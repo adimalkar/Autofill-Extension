@@ -12,7 +12,7 @@
 import { readResumeFile, validateFile, isSupported } from './file-reader.js';
 import * as tier1 from './tier1-regex.js';
 import { parseWithLLM, hasApiKey, getConfiguredProvider, estimateCost } from './tier3-llm-parser.js';
-import { scoreAll, getOverallConfidence, generateSummary } from './confidence-scorer.js';
+import { scoreField, scoreAll, getOverallConfidence, generateSummary } from './confidence-scorer.js';
 
 /**
  * Parser configuration
@@ -236,19 +236,95 @@ export async function parseResume(file, options = {}) {
  * @param {Object} newData - New extraction to merge (e.g., Tier 3)
  * @returns {Object} Merged data
  */
-function mergeExtractions(baseData, newData) {
-    const merged = { ...baseData };
-    
+export function mergeExtractions(baseData, newData) {
+    const merged = baseData && typeof baseData === 'object' ? { ...baseData } : {};
+    if (!newData || typeof newData !== 'object') {
+        return merged;
+    }
+
     for (const [key, value] of Object.entries(newData)) {
-        // Skip null, undefined, empty strings, and empty arrays
+        // Skip null, undefined, blank strings, and empty arrays
         if (value === null || value === undefined) continue;
-        if (value === '') continue;
+        if (typeof value === 'string' && value.trim() === '') continue;
         if (Array.isArray(value) && value.length === 0) continue;
-        
+
         // New data takes priority
         merged[key] = value;
     }
-    
+
+    return merged;
+}
+
+/**
+ * Normalize skills from array or delimited string into a deduplicated array
+ * @param {string|string[]} skillsData
+ * @returns {string[]}
+ */
+function normalizeSkillsList(skillsData) {
+    if (!skillsData) return [];
+
+    let items = [];
+    if (Array.isArray(skillsData)) {
+        items = skillsData.map(s => (typeof s === 'string' ? s.trim() : String(s ?? '').trim()));
+    } else if (typeof skillsData === 'string') {
+        items = skillsData.split(/[,;|\n]+/).map(s => s.trim());
+    }
+
+    return [...new Set(items.filter(Boolean))];
+}
+
+function normalizeKey(str) {
+    return typeof str === 'string' ? str.trim().toLowerCase() : '';
+}
+
+function isSameEducation(a, b) {
+    const schoolA = normalizeKey(a.schoolName);
+    const schoolB = normalizeKey(b.schoolName);
+    if (schoolA && schoolB) {
+        return schoolA === schoolB || schoolA.includes(schoolB) || schoolB.includes(schoolA);
+    }
+    const degreeA = normalizeKey(a.degreeType);
+    const degreeB = normalizeKey(b.degreeType);
+    const majorA = normalizeKey(a.major);
+    const majorB = normalizeKey(b.major);
+    return Boolean((degreeA && degreeA === degreeB) || (majorA && majorA === majorB));
+}
+
+function isSameWorkExperience(a, b) {
+    const titleA = normalizeKey(a.jobTitle);
+    const titleB = normalizeKey(b.jobTitle);
+    const empA = normalizeKey(a.employer);
+    const empB = normalizeKey(b.employer);
+
+    const employersCompatible = !empA || !empB || empA === empB || empA.includes(empB) || empB.includes(empA);
+    if (!employersCompatible) {
+        return false;
+    }
+
+    if (titleA && titleB) {
+        return titleA === titleB || titleA.includes(titleB) || titleB.includes(titleA);
+    }
+    return Boolean(empA && empB);
+}
+
+function mergeEntryFields(primary, secondary) {
+    const merged = { ...primary };
+    for (const [key, value] of Object.entries(secondary)) {
+        if ((merged[key] === undefined || merged[key] === '') && value !== undefined && value !== '') {
+            merged[key] = value;
+        }
+    }
+    // Prefer a strictly more specific title/employer when one is a substring of the other
+    for (const key of ['jobTitle', 'employer']) {
+        if (
+            typeof primary[key] === 'string' &&
+            typeof secondary[key] === 'string' &&
+            secondary[key].length > primary[key].length &&
+            normalizeKey(secondary[key]).includes(normalizeKey(primary[key]))
+        ) {
+            merged[key] = secondary[key];
+        }
+    }
     return merged;
 }
 
@@ -261,19 +337,11 @@ export function convertToProfile(parsedData) {
     if (!parsedData || !parsedData.data) {
         return null;
     }
-    
+
     const data = parsedData.data;
-    
-    // Parse skills from string or array
-    const parseSkills = (skillsData) => {
-        if (!skillsData) return [];
-        if (Array.isArray(skillsData)) return skillsData;
-        if (typeof skillsData === 'string') {
-            return skillsData.split(',').map(s => s.trim()).filter(s => s);
-        }
-        return [];
-    };
-    
+    const parsedSkills = normalizeSkillsList(data.skills);
+    const detailedTechnical = normalizeSkillsList(data.skillsDetailed?.technical);
+
     // Build profile matching the schema
     const profile = {
         personalInfo: {
@@ -302,7 +370,7 @@ export function convertToProfile(parsedData) {
         workExperience: [], // Populated below
         projects: [], // Populated below
         skills: {
-            technical: parseSkills(data.skills) || data.skillsDetailed?.technical || [],
+            technical: parsedSkills.length > 0 ? parsedSkills : detailedTechnical,
             frameworks: data.skillsDetailed?.frameworks || [],
             tools: data.skillsDetailed?.tools || [],
             databases: data.skillsDetailed?.databases || [],
@@ -332,50 +400,71 @@ export function convertToProfile(parsedData) {
             howDidYouHear: ''
         }
     };
-    
-    // If LLM extracted top-level education fields, create an education entry
-    if (data.schoolName || data.degreeType || data.major) {
-        profile.education.push({
+
+    const topEducation = (data.schoolName || data.degreeType || data.major)
+        ? {
             schoolName: data.schoolName || '',
             degreeType: data.degreeType || '',
             major: data.major || '',
             gpa: data.gpa || '',
             startDate: data.educationStartDate || '',
             endDate: data.educationEndDate || ''
-        });
+        }
+        : null;
+
+    const sectionEducation = data.sections?.education
+        ? parseEducationSection(data.sections.education, data)
+        : null;
+
+    if (topEducation && sectionEducation) {
+        if (isSameEducation(topEducation, sectionEducation)) {
+            const mergedEdu = mergeEntryFields(topEducation, sectionEducation);
+            if (!mergedEdu.endDate && sectionEducation.graduationDate) {
+                mergedEdu.endDate = sectionEducation.graduationDate;
+            }
+            profile.education.push(mergedEdu);
+        } else {
+            profile.education.push(topEducation, sectionEducation);
+        }
+    } else if (topEducation) {
+        profile.education.push(topEducation);
+    } else if (sectionEducation) {
+        profile.education.push(sectionEducation);
     }
-    
-    // If LLM extracted top-level work experience fields, create an entry
-    if (data.currentEmployer || data.currentJobTitle) {
-        profile.workExperience.push({
+
+    const topExperience = (data.currentEmployer || data.currentJobTitle)
+        ? {
             employer: data.currentEmployer || '',
             jobTitle: data.currentJobTitle || '',
             startDate: data.jobStartDate || '',
             endDate: data.jobEndDate || '',
             jobDescription: data.jobDescription || ''
-        });
-    }
-    
-    // Parse education from sections if available
-    if (data.sections?.education) {
-        const eduEntry = parseEducationSection(data.sections.education, data);
-        if (eduEntry) {
-            profile.education.push(eduEntry);
         }
+        : null;
+
+    const sectionExperience = data.sections?.experience
+        ? parseExperienceSection(data.sections.experience, data)
+        : [];
+
+    if (topExperience) {
+        const matchIndex = sectionExperience.findIndex(entry => isSameWorkExperience(topExperience, entry));
+        if (matchIndex !== -1) {
+            const mergedList = [...sectionExperience];
+            mergedList[matchIndex] = mergeEntryFields(topExperience, sectionExperience[matchIndex]);
+            profile.workExperience.push(...mergedList);
+        } else {
+            profile.workExperience.push(topExperience, ...sectionExperience);
+        }
+    } else {
+        profile.workExperience.push(...sectionExperience);
     }
-    
-    // Parse work experience from sections if available
-    if (data.sections?.experience) {
-        const expEntries = parseExperienceSection(data.sections.experience, data);
-        profile.workExperience.push(...expEntries);
-    }
-    
+
     // Parse projects from sections if available
     if (data.sections?.projects) {
         const projEntries = parseProjectsSection(data.sections.projects);
         profile.projects.push(...projEntries);
     }
-    
+
     return profile;
 }
 
@@ -385,15 +474,16 @@ export function convertToProfile(parsedData) {
  * @param {Object} data - Additional extracted data
  * @returns {Object|null} Education entry
  */
-function parseEducationSection(text, data) {
+export function parseEducationSection(text, data = {}) {
     if (!text || text.trim().length < 10) {
         return null;
     }
-    
-    // Try to extract degree and school
-    const degrees = data.degrees || [];
-    const dates = data.dateRanges || [];
-    
+
+    // Extract date ranges specifically from the education section first so experience dates do not leak in
+    const sectionDateRanges = tier1.extractDateRanges(text);
+    const sectionDates = tier1.extractDates(text);
+    const degrees = data.degrees || tier1.extractDegrees(text) || [];
+
     // Basic education entry
     const entry = {
         schoolName: '',
@@ -402,20 +492,20 @@ function parseEducationSection(text, data) {
         gpa: data.gpa || '',
         graduationDate: ''
     };
-    
-    // Try to find school name (usually capitalized, may include "University", "College", "Institute")
-    const schoolPattern = /([A-Z][a-zA-Z\s&]+(?:University|College|Institute|School)[a-zA-Z\s]*)/;
+
+    // Try to find school name on a single line (may include "University", "College", "Institute", "School")
+    const schoolPattern = /([A-Z][a-zA-Z \t&]+(?:University|College|Institute|School)(?:[ \t]+of[ \t]+[A-Za-z \t&]+)?)/;
     const schoolMatch = text.match(schoolPattern);
     if (schoolMatch) {
         entry.schoolName = schoolMatch[1].trim();
     }
-    
+
     // Try to find major
     const majorPatterns = [
         /(?:Major|Degree|B\.?S\.?|B\.?A\.?|M\.?S\.?|M\.?A\.?)\s+(?:in\s+)?([A-Za-z\s]+?)(?:\.|,|\n|$)/i,
         /(?:Computer Science|Engineering|Business|Finance|Mathematics|Physics|Chemistry|Biology|Psychology)/i
     ];
-    
+
     for (const pattern of majorPatterns) {
         const match = text.match(pattern);
         if (match) {
@@ -423,13 +513,30 @@ function parseEducationSection(text, data) {
             break;
         }
     }
-    
-    // Use first date range for graduation
-    if (dates.length > 0) {
-        entry.graduationDate = dates[0].end === 'Present' ? '' : dates[0].end;
+
+    if (sectionDateRanges.length > 0) {
+        entry.startDate = sectionDateRanges[0].start;
+        entry.graduationDate = sectionDateRanges[0].end === 'Present' ? '' : sectionDateRanges[0].end;
+    } else if (sectionDates.length > 0) {
+        entry.graduationDate = sectionDates[sectionDates.length - 1];
     }
-    
+
     return entry;
+}
+
+const DATE_RANGE_STRIP_PATTERN = /\s*[\(\[]?\s*(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s*\.?\s*\d{4}\s*[-–—to]+\s*(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s*\.?\s*\d{4}|Present|Current)\s*[\)\]]?/gi;
+
+function stripDateRanges(line) {
+    return line
+        .replace(DATE_RANGE_STRIP_PATTERN, ' ')
+        .replace(/\s*[|–—-]\s*$/, '')
+        .replace(/^\s*[|–—-]\s*/, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+function isBulletLine(line) {
+    return /^[•\-*▪◦]/.test(line);
 }
 
 /**
@@ -438,66 +545,74 @@ function parseEducationSection(text, data) {
  * @param {Object} data - Additional extracted data
  * @returns {Array} Array of work experience entries
  */
-function parseExperienceSection(text, data) {
+export function parseExperienceSection(text, data = {}) {
     if (!text || text.trim().length < 20) {
         return [];
     }
-    
+
     const entries = [];
-    const dateRanges = data.dateRanges || [];
-    
-    // Try to split by date ranges or common separators
     const lines = text.split('\n').filter(l => l.trim());
-    
+
     // Look for job titles (common patterns)
-    const titlePattern = /(?:Software\s*Engineer|Developer|Manager|Analyst|Designer|Consultant|Intern|Associate|Director|Lead|Senior|Junior|Principal)/i;
-    
-    // Simple heuristic: find lines that look like job titles
+    const titlePattern = /(?:Software\s*Engineer|Engineer|Developer|Manager|Analyst|Designer|Consultant|Intern|Associate|Director|Lead|Senior|Junior|Principal|Architect|Scientist)/i;
+
     let currentEntry = null;
-    
+
     for (const line of lines) {
         const trimmedLine = line.trim();
-        
-        // Check if this looks like a job title line
-        if (titlePattern.test(trimmedLine) && trimmedLine.length < 80) {
-            // Save previous entry if exists
+        const lineDates = tier1.extractDateRanges(trimmedLine);
+        const cleanedLine = lineDates.length > 0 ? stripDateRanges(trimmedLine) : trimmedLine;
+        const bullet = isBulletLine(trimmedLine);
+
+        // Check if this looks like a job title line (never treat bullet points as new job titles)
+        if (!bullet && cleanedLine && titlePattern.test(cleanedLine) && cleanedLine.length < 80) {
             if (currentEntry && currentEntry.jobTitle) {
                 entries.push(currentEntry);
             }
-            
+
             currentEntry = {
-                currentEmployer: '',
-                currentJobTitle: trimmedLine,
-                startDate: '',
-                endDate: '',
+                employer: '',
+                jobTitle: cleanedLine,
+                startDate: lineDates[0]?.start || '',
+                endDate: lineDates[0]?.end || '',
                 jobDescription: ''
             };
         } else if (currentEntry) {
-            // This might be company name or description
-            if (!currentEntry.currentEmployer && trimmedLine.length < 60) {
-                currentEntry.currentEmployer = trimmedLine;
+            if (lineDates.length > 0 && !currentEntry.startDate) {
+                currentEntry.startDate = lineDates[0].start;
+                currentEntry.endDate = lineDates[0].end;
+                if (cleanedLine) {
+                    if (!currentEntry.employer && cleanedLine.length < 60 && !bullet) {
+                        currentEntry.employer = cleanedLine;
+                    } else {
+                        currentEntry.jobDescription += (currentEntry.jobDescription ? '\n' : '') + cleanedLine;
+                    }
+                }
+            } else if (!currentEntry.employer && !bullet && trimmedLine.length < 60) {
+                currentEntry.employer = cleanedLine || trimmedLine;
             } else {
-                // Add to description
                 currentEntry.jobDescription += (currentEntry.jobDescription ? '\n' : '') + trimmedLine;
             }
         }
     }
-    
-    // Don't forget the last entry
-    if (currentEntry && currentEntry.currentJobTitle) {
+
+    if (currentEntry && currentEntry.jobTitle) {
         entries.push(currentEntry);
     }
-    
-    // If we found date ranges, try to assign them
-    if (dateRanges.length > 0 && entries.length > 0) {
-        entries.forEach((entry, i) => {
-            if (dateRanges[i]) {
-                entry.startDate = dateRanges[i].start;
-                entry.endDate = dateRanges[i].end;
+
+    // Fallback: assign section-level date ranges only to entries missing inline dates
+    const sectionDateRanges = tier1.extractDateRanges(text);
+    if (sectionDateRanges.length > 0 && entries.length > 0) {
+        let rangeIndex = 0;
+        for (const entry of entries) {
+            if (!entry.startDate && sectionDateRanges[rangeIndex]) {
+                entry.startDate = sectionDateRanges[rangeIndex].start;
+                entry.endDate = sectionDateRanges[rangeIndex].end;
             }
-        });
+            rangeIndex++;
+        }
     }
-    
+
     return entries;
 }
 
@@ -506,28 +621,28 @@ function parseExperienceSection(text, data) {
  * @param {string} text - Projects section text
  * @returns {Array} Array of project entries
  */
-function parseProjectsSection(text) {
+export function parseProjectsSection(text) {
     if (!text || text.trim().length < 20) {
         return [];
     }
-    
+
     const entries = [];
     const lines = text.split('\n').filter(l => l.trim());
-    
+
     let currentProject = null;
-    
+
     for (const line of lines) {
         const trimmedLine = line.trim();
-        
+
         // Check if this looks like a project title (short, possibly capitalized)
-        if (trimmedLine.length < 60 && /^[A-Z]/.test(trimmedLine) && 
+        if (trimmedLine.length < 60 && /^[A-Z]/.test(trimmedLine) &&
             !trimmedLine.startsWith('•') && !trimmedLine.startsWith('-')) {
-            
+
             // Save previous project if exists
             if (currentProject && currentProject.name) {
                 entries.push(currentProject);
             }
-            
+
             currentProject = {
                 name: trimmedLine,
                 description: '',
@@ -537,7 +652,7 @@ function parseProjectsSection(text) {
         } else if (currentProject) {
             // Add to description
             currentProject.description += (currentProject.description ? '\n' : '') + trimmedLine;
-            
+
             // Look for URLs
             const urlMatch = trimmedLine.match(/https?:\/\/[^\s]+/);
             if (urlMatch) {
@@ -545,12 +660,12 @@ function parseProjectsSection(text) {
             }
         }
     }
-    
+
     // Don't forget the last project
     if (currentProject && currentProject.name) {
         entries.push(currentProject);
     }
-    
+
     return entries;
 }
 
@@ -563,9 +678,9 @@ export function getFieldsForReview(parsedData) {
     if (!parsedData || !parsedData.scores || !parsedData.data) {
         return [];
     }
-    
+
     const forReview = [];
-    
+
     for (const [fieldName, scoreData] of Object.entries(parsedData.scores)) {
         if (scoreData.needsReview && parsedData.data[fieldName]) {
             forReview.push({
@@ -576,30 +691,42 @@ export function getFieldsForReview(parsedData) {
             });
         }
     }
-    
+
     return forReview.sort((a, b) => a.score - b.score);
 }
 
 /**
- * Merge user corrections with parsed data
+ * Merge user corrections with parsed data and refresh affected scores/summary
  * @param {Object} parsedData - Original parsed data
  * @param {Object} corrections - User-provided corrections
  * @returns {Object} Merged data
  */
 export function applyCorrections(parsedData, corrections) {
-    if (!parsedData || !parsedData.data) {
+    if (!parsedData || !parsedData.data || !corrections || typeof corrections !== 'object') {
         return parsedData;
     }
-    
+
     const mergedData = { ...parsedData.data };
-    
+    const updatedScores = parsedData.scores ? { ...parsedData.scores } : null;
+
     for (const [field, value] of Object.entries(corrections)) {
         mergedData[field] = value;
+
+        if (updatedScores) {
+            const context = typeof value === 'string' && parsedData.rawText
+                ? { fullText: parsedData.rawText }
+                : {};
+            updatedScores[field] = scoreField(field, value, context);
+        }
     }
-    
+
     return {
         ...parsedData,
         data: mergedData,
+        ...(updatedScores ? {
+            scores: updatedScores,
+            summary: generateSummary(mergedData, updatedScores)
+        } : {}),
         corrected: true
     };
 }
@@ -613,7 +740,7 @@ export function exportAsJson(parsedData) {
     if (!parsedData || !parsedData.data) {
         return null;
     }
-    
+
     const profile = convertToProfile(parsedData);
     return JSON.stringify(profile, null, 2);
 }
