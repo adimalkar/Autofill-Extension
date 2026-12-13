@@ -68,10 +68,57 @@
     // DOM UTILITIES (Inline for content script)
     // ========================================
     
+    function escapeAttrValue(value) {
+        return String(value)
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"')
+            .replace(/[\n\r\f]/g, ' ');
+    }
+
+    function cssEscapeIdent(value) {
+        const str = String(value);
+        if (typeof globalThis.CSS?.escape === 'function') {
+            return globalThis.CSS.escape(str);
+        }
+        return str.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+    }
+
+    function extractLabelText(labelElement, excludedField) {
+        if (!labelElement) return '';
+        if (labelElement.childNodes && typeof labelElement.childNodes[Symbol.iterator] === 'function') {
+            const parts = [];
+            const collect = (node) => {
+                if (!node || node === excludedField) return;
+                if (node.nodeType === 3) {
+                    parts.push(node.textContent || '');
+                    return;
+                }
+                const tag = node.tagName?.toUpperCase();
+                if (tag && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag)) {
+                    return;
+                }
+                if (node.childNodes && typeof node.childNodes[Symbol.iterator] === 'function') {
+                    for (const child of node.childNodes) {
+                        collect(child);
+                    }
+                } else if (node.textContent) {
+                    parts.push(node.textContent);
+                }
+            };
+            collect(labelElement);
+            return parts.join('').replace(/\s+/g, ' ').trim();
+        }
+        return (labelElement.textContent || '').trim();
+    }
+
     /**
      * Recursively query all elements matching a selector, including inside Shadow DOM
      */
     function deepQuerySelectorAll(root, selector) {
+        if (!root || typeof root.querySelectorAll !== 'function' || !selector) {
+            return [];
+        }
+
         const results = [];
         
         try {
@@ -79,15 +126,42 @@
             results.push(...directMatches);
         } catch (e) { /* ignore */ }
         
-        const allElements = root.querySelectorAll('*');
-        for (const element of allElements) {
-            if (element.shadowRoot) {
-                const shadowMatches = deepQuerySelectorAll(element.shadowRoot, selector);
-                results.push(...shadowMatches);
+        try {
+            const allElements = root.querySelectorAll('*');
+            for (const element of allElements) {
+                if (element.shadowRoot) {
+                    const shadowMatches = deepQuerySelectorAll(element.shadowRoot, selector);
+                    results.push(...shadowMatches);
+                }
             }
-        }
+        } catch (e) { /* ignore */ }
         
         return results;
+    }
+
+    function deepQuerySelector(root, selector) {
+        if (!root || typeof root.querySelector !== 'function' || !selector) {
+            return null;
+        }
+
+        try {
+            const direct = root.querySelector(selector);
+            if (direct) return direct;
+        } catch (e) { /* ignore */ }
+
+        if (typeof root.querySelectorAll === 'function') {
+            try {
+                const allElements = root.querySelectorAll('*');
+                for (const element of allElements) {
+                    if (element.shadowRoot) {
+                        const match = deepQuerySelector(element.shadowRoot, selector);
+                        if (match) return match;
+                    }
+                }
+            } catch (e) { /* ignore */ }
+        }
+
+        return null;
     }
     
     /**
@@ -96,12 +170,19 @@
     function getAllFormFields(root = document) {
         const selector = 'input, textarea, select';
         const fields = deepQuerySelectorAll(root, selector);
+        const seen = new Set();
         
         return fields.filter(field => {
-            if (field.type === 'hidden') return false;
-            if (['submit', 'button', 'reset', 'image'].includes(field.type)) return false;
+            if (!field || seen.has(field)) return false;
+            seen.add(field);
+
+            const fieldType = typeof field.type === 'string' ? field.type.toLowerCase() : '';
+            const tagName = field.tagName?.toUpperCase() || '';
+
+            if (fieldType === 'hidden') return false;
+            if (['submit', 'button', 'reset', 'image'].includes(fieldType)) return false;
             if (field.disabled) return false;
-            if (field.readOnly && field.tagName !== 'SELECT') return false;
+            if (field.readOnly && tagName !== 'SELECT') return false;
             if (!isElementVisible(field)) return false;
             return true;
         });
@@ -111,9 +192,10 @@
      * Check if an element is visible
      */
     function isElementVisible(element) {
-        if (!element) return false;
+        if (!element || element.isConnected === false) return false;
         
-        const style = window.getComputedStyle(element);
+        const view = element.ownerDocument?.defaultView || window;
+        const style = view.getComputedStyle(element);
         if (style.display === 'none') return false;
         if (style.visibility === 'hidden') return false;
         if (style.opacity === '0') return false;
@@ -138,29 +220,75 @@
             automationId: field.getAttribute('data-automation-id') || '',
             label: ''
         };
+
+        const labels = [];
+        const seenLabels = new Set();
+        const addLabel = (text) => {
+            const trimmed = typeof text === 'string' ? text.trim() : '';
+            if (trimmed && !seenLabels.has(trimmed)) {
+                seenLabels.add(trimmed);
+                labels.push(trimmed);
+            }
+        };
+
+        const doc = field.ownerDocument || document;
+        const rootNode = typeof field.getRootNode === 'function' ? field.getRootNode() : null;
         
-        // Find associated label
+        // Find associated label (supporting Shadow DOM and special-char IDs)
         if (field.id) {
-            const label = document.querySelector(`label[for="${field.id}"]`);
-            if (label) context.label = label.textContent.trim();
+            const forSelector = `label[for="${escapeAttrValue(field.id)}"]`;
+            let label = null;
+            if (rootNode && typeof rootNode.querySelector === 'function') {
+                try {
+                    label = rootNode.querySelector(forSelector);
+                } catch (e) { /* ignore */ }
+            }
+            if (!label && rootNode !== doc) {
+                try {
+                    label = doc.querySelector(forSelector);
+                } catch (e) { /* ignore */ }
+            }
+            if (!label) {
+                label = deepQuerySelector(doc, forSelector);
+            }
+            if (label) addLabel(extractLabelText(label, field));
         }
         
         // Check parent label
         let parent = field.parentElement;
-        while (parent && parent !== document.body) {
-            if (parent.tagName === 'LABEL') {
-                context.label = parent.textContent.replace(field.value || '', '').trim();
+        while (parent && parent !== doc.body) {
+            if (parent.tagName?.toUpperCase() === 'LABEL') {
+                addLabel(extractLabelText(parent, field));
                 break;
             }
             parent = parent.parentElement;
         }
         
-        // Check aria-labelledby
+        // Check aria-labelledby (supports multiple space-separated IDs)
         const labelledBy = field.getAttribute('aria-labelledby');
         if (labelledBy) {
-            const labelEl = document.getElementById(labelledBy);
-            if (labelEl) context.label = labelEl.textContent.trim();
+            const ids = labelledBy.trim().split(/\s+/).filter(Boolean);
+            const parts = [];
+            for (const id of ids) {
+                let labelEl = null;
+                if (rootNode && typeof rootNode.getElementById === 'function') {
+                    labelEl = rootNode.getElementById(id);
+                }
+                if (!labelEl && rootNode && typeof rootNode.querySelector === 'function') {
+                    try {
+                        labelEl = rootNode.querySelector(`#${cssEscapeIdent(id)}`);
+                    } catch (e) { /* ignore */ }
+                }
+                if (!labelEl) {
+                    labelEl = doc.getElementById(id) || deepQuerySelector(doc, `#${cssEscapeIdent(id)}`);
+                }
+                const text = labelEl?.textContent?.trim();
+                if (text) parts.push(text);
+            }
+            if (parts.length > 0) addLabel(parts.join(' '));
         }
+
+        context.label = labels.join(' | ');
         
         // Build search string
         context.searchString = [
@@ -175,6 +303,10 @@
         
         return context;
     }
+
+    function matchesDomain(hostname, domain) {
+        return hostname === domain || hostname.endsWith(`.${domain}`);
+    }
     
     /**
      * Detect which job site we're on
@@ -182,14 +314,17 @@
     function detectJobSite() {
         const hostname = window.location.hostname.toLowerCase();
         
-        if (hostname.includes('workday.com') || hostname.includes('myworkdayjobs.com')) return 'workday';
-        if (hostname.includes('greenhouse.io')) return 'greenhouse';
-        if (hostname.includes('lever.co')) return 'lever';
-        if (hostname.includes('linkedin.com')) return 'linkedin';
-        if (hostname.includes('indeed.com')) return 'indeed';
-        if (hostname.includes('icims.com')) return 'icims';
-        if (hostname.includes('smartrecruiters.com')) return 'smartrecruiters';
-        if (hostname.includes('taleo.net')) return 'taleo';
+        if (matchesDomain(hostname, 'workday.com') || matchesDomain(hostname, 'myworkdayjobs.com')) return 'workday';
+        if (matchesDomain(hostname, 'greenhouse.io')) return 'greenhouse';
+        if (matchesDomain(hostname, 'lever.co')) return 'lever';
+        if (matchesDomain(hostname, 'linkedin.com')) return 'linkedin';
+        if (matchesDomain(hostname, 'indeed.com')) return 'indeed';
+        if (matchesDomain(hostname, 'icims.com')) return 'icims';
+        if (matchesDomain(hostname, 'smartrecruiters.com')) return 'smartrecruiters';
+        if (matchesDomain(hostname, 'taleo.net')) return 'taleo';
+        if (matchesDomain(hostname, 'brassring.com')) return 'brassring';
+        if (matchesDomain(hostname, 'jobvite.com')) return 'jobvite';
+        if (matchesDomain(hostname, 'ashbyhq.com')) return 'ashby';
         
         return null;
     }
