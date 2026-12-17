@@ -59,12 +59,30 @@ const DEFAULT_CONTEXT = {
     applicationUrl: null
 };
 
+const VALID_STATUSES = new Set(Object.values(STATES));
+
+function createDefaultContext() {
+    return {
+        ...DEFAULT_CONTEXT,
+        filledFields: [],
+        pendingFields: [],
+        errors: []
+    };
+}
+
+function getExtensionStorage() {
+    if (typeof chrome === 'undefined' || !chrome?.storage) {
+        return null;
+    }
+    return chrome.storage.session || chrome.storage.local || null;
+}
+
 /**
  * StateMachine class for managing autofill state
  */
 export class StateMachine {
     constructor() {
-        this.context = { ...DEFAULT_CONTEXT };
+        this.context = createDefaultContext();
         this.listeners = new Set();
         this.initialized = false;
     }
@@ -80,12 +98,20 @@ export class StateMachine {
         try {
             const stored = await this.loadState();
             if (stored && this.isStateValid(stored)) {
-                this.context = stored;
+                this.context = {
+                    ...createDefaultContext(),
+                    ...stored,
+                    filledFields: Array.isArray(stored.filledFields) ? [...stored.filledFields] : [],
+                    pendingFields: Array.isArray(stored.pendingFields) ? [...stored.pendingFields] : [],
+                    errors: Array.isArray(stored.errors) ? [...stored.errors] : []
+                };
+            } else {
+                this.context = createDefaultContext();
             }
             this.initialized = true;
         } catch (error) {
             console.error('[StateMachine] Failed to initialize:', error);
-            this.context = { ...DEFAULT_CONTEXT };
+            this.context = createDefaultContext();
             this.initialized = true;
         }
     }
@@ -97,13 +123,15 @@ export class StateMachine {
      * @returns {boolean} True if valid
      */
     isStateValid(state) {
-        if (!state || !state.lastUpdate) return false;
+        if (!state || typeof state !== 'object') return false;
+        if (!VALID_STATUSES.has(state.status)) return false;
+        if (typeof state.lastUpdate !== 'number' || !Number.isFinite(state.lastUpdate)) return false;
         
         // State expires after 5 minutes of inactivity
         const MAX_AGE_MS = 5 * 60 * 1000;
         const age = Date.now() - state.lastUpdate;
         
-        if (age > MAX_AGE_MS) {
+        if (age > MAX_AGE_MS || age < -60000) {
             console.log('[StateMachine] State expired, resetting');
             return false;
         }
@@ -117,7 +145,14 @@ export class StateMachine {
      * @returns {object} Current state context
      */
     getState() {
-        return { ...this.context };
+        return {
+            ...this.context,
+            filledFields: this.context.filledFields.map(f => ({ ...f })),
+            pendingFields: this.context.pendingFields.map(f =>
+                typeof f === 'object' && f !== null ? { ...f } : f
+            ),
+            errors: this.context.errors.map(e => ({ ...e }))
+        };
     }
     
     /**
@@ -155,20 +190,26 @@ export class StateMachine {
         }
         
         const oldStatus = this.context.status;
+        const baseContext = (oldStatus === STATES.IDLE && newStatus === STATES.DETECTING)
+            ? createDefaultContext()
+            : this.context;
+        const safeUpdates = (contextUpdates && typeof contextUpdates === 'object')
+            ? contextUpdates
+            : {};
         
         this.context = {
-            ...this.context,
-            ...contextUpdates,
+            ...baseContext,
+            ...safeUpdates,
             status: newStatus,
             lastUpdate: Date.now()
         };
         
-        // Set start time when beginning a new fill
-        if (oldStatus === STATES.IDLE && newStatus === STATES.DETECTING) {
+        // Set start time when beginning a new fill (or resuming into detecting after error)
+        if (newStatus === STATES.DETECTING && !this.context.startTime) {
             this.context.startTime = Date.now();
         }
         
-        // Clear start time when complete or error
+        // Clear start time when complete or idle
         if (newStatus === STATES.COMPLETE || newStatus === STATES.IDLE) {
             this.context.startTime = null;
         }
@@ -190,9 +231,10 @@ export class StateMachine {
      * @returns {Promise<void>}
      */
     async updateContext(updates) {
+        const safeUpdates = (updates && typeof updates === 'object') ? updates : {};
         this.context = {
             ...this.context,
-            ...updates,
+            ...safeUpdates,
             lastUpdate: Date.now()
         };
         
@@ -207,10 +249,14 @@ export class StateMachine {
      * @param {string} value - Value that was filled
      */
     async recordFilledField(fieldId, fieldType, value) {
+        const serializedValue = value === undefined || value === null
+            ? value
+            : String(value).substring(0, 50); // Truncate for storage
+
         const record = {
             fieldId,
             fieldType,
-            value: value?.substring(0, 50), // Truncate for storage
+            value: serializedValue,
             timestamp: Date.now()
         };
         
@@ -220,9 +266,10 @@ export class StateMachine {
         ];
         
         // Remove from pending if present
-        this.context.pendingFields = this.context.pendingFields.filter(
-            f => f.fieldId !== fieldId
+        this.context.pendingFields = this.context.pendingFields.filter(f =>
+            typeof f === 'string' ? f !== fieldId : f?.fieldId !== fieldId
         );
+        this.context.lastUpdate = Date.now();
         
         await this.saveState();
     }
@@ -235,7 +282,7 @@ export class StateMachine {
      */
     async recordError(message, details = {}) {
         const error = {
-            message,
+            message: String(message ?? 'Unknown error'),
             details,
             timestamp: Date.now()
         };
@@ -244,6 +291,7 @@ export class StateMachine {
             ...this.context.errors.slice(-9), // Keep last 10 errors
             error
         ];
+        this.context.lastUpdate = Date.now();
         
         await this.saveState();
     }
@@ -255,7 +303,7 @@ export class StateMachine {
      */
     async reset() {
         this.context = {
-            ...DEFAULT_CONTEXT,
+            ...createDefaultContext(),
             lastUpdate: Date.now()
         };
         
@@ -271,7 +319,8 @@ export class StateMachine {
     async saveState() {
         try {
             // Use session storage if available (MV3), fall back to local
-            const storage = chrome.storage.session || chrome.storage.local;
+            const storage = getExtensionStorage();
+            if (!storage) return;
             
             await storage.set({
                 [STORAGE_KEYS.STATE]: this.context
@@ -288,9 +337,10 @@ export class StateMachine {
      */
     async loadState() {
         try {
-            const storage = chrome.storage.session || chrome.storage.local;
+            const storage = getExtensionStorage();
+            if (!storage) return null;
             const result = await storage.get(STORAGE_KEYS.STATE);
-            return result[STORAGE_KEYS.STATE] || null;
+            return result?.[STORAGE_KEYS.STATE] || null;
         } catch (error) {
             console.error('[StateMachine] Failed to load state:', error);
             return null;
@@ -388,8 +438,10 @@ export async function withState(targetState, action, options = {}) {
         const result = await action(sm);
         return result;
     } catch (error) {
-        await sm.recordError(error.message, { stack: error.stack });
-        await sm.transition(errorState);
+        await sm.recordError(error?.message || String(error), { stack: error?.stack });
+        if (sm.canTransitionTo(errorState)) {
+            await sm.transition(errorState);
+        }
         throw error;
     }
 }
