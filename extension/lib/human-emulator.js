@@ -64,6 +64,141 @@ export function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function getView(element) {
+    return element?.ownerDocument?.defaultView || globalThis;
+}
+
+function getDocument(element) {
+    return element?.ownerDocument || globalThis.document;
+}
+
+function getNativePropertySetter(element, propName, defaultTagName = 'INPUT') {
+    const view = getView(element);
+    const tagName = element?.tagName?.toUpperCase() || defaultTagName;
+
+    let ctorName = 'HTMLInputElement';
+    if (tagName === 'TEXTAREA') {
+        ctorName = 'HTMLTextAreaElement';
+    } else if (tagName === 'SELECT') {
+        ctorName = 'HTMLSelectElement';
+    }
+
+    const proto = view?.[ctorName]?.prototype;
+    return proto ? Object.getOwnPropertyDescriptor(proto, propName)?.set : undefined;
+}
+
+function createEvent(element, eventCtorName, type, init = { bubbles: true, cancelable: true }) {
+    const view = getView(element);
+    const EventCtor = view?.[eventCtorName] || globalThis[eventCtorName] || view?.Event || globalThis.Event;
+    return new EventCtor(type, init);
+}
+
+function syncReactTracker(element, previousValue) {
+    if (element?._valueTracker && typeof element._valueTracker.setValue === 'function') {
+        const currentValue = element.value !== undefined && element.value !== null
+            ? String(element.value)
+            : '';
+        element._valueTracker.setValue(
+            previousValue !== currentValue ? previousValue : (currentValue === '' ? ' ' : '')
+        );
+    }
+}
+
+function syncReactCheckedTracker(element, previousChecked) {
+    if (element?._valueTracker && typeof element._valueTracker.setValue === 'function') {
+        element._valueTracker.setValue(String(Boolean(previousChecked)));
+    }
+}
+
+function setNativeValue(element, value) {
+    const previousValue = element.value !== undefined && element.value !== null
+        ? String(element.value)
+        : '';
+    const nativeSetter = getNativePropertySetter(element, 'value');
+
+    if (nativeSetter) {
+        nativeSetter.call(element, value);
+    } else {
+        element.value = value;
+    }
+
+    syncReactTracker(element, previousValue);
+}
+
+function getSelectionRange(element) {
+    const currentValue = element.value !== undefined && element.value !== null
+        ? String(element.value)
+        : '';
+    try {
+        const start = element.selectionStart;
+        const end = element.selectionEnd;
+        if (typeof start === 'number' && typeof end === 'number') {
+            return { start, end, supported: true };
+        }
+    } catch {
+        // Input types such as email, number, and date throw InvalidStateError
+    }
+    return { start: currentValue.length, end: currentValue.length, supported: false };
+}
+
+function setSelectionCaret(element, position) {
+    try {
+        if (typeof element.selectionStart === 'number') {
+            element.selectionStart = element.selectionEnd = position;
+        }
+    } catch {
+        // Ignore on input types that do not support selection
+    }
+}
+
+function getKeyCodeForChar(char) {
+    if (char === ' ') return 'Space';
+    if (/^[a-zA-Z]$/.test(char)) return `Key${char.toUpperCase()}`;
+    if (/^[0-9]$/.test(char)) return `Digit${char}`;
+    return '';
+}
+
+function findMatchingSelectOption(select, value) {
+    const options = Array.from(select.options || []);
+    const strValue = String(value);
+    const normalized = strValue.toLowerCase().trim();
+
+    let match = options.find(opt => opt.value === strValue || opt.text === strValue);
+    if (!match) {
+        match = options.find(opt =>
+            opt.value.toLowerCase().trim() === normalized ||
+            opt.text.toLowerCase().trim() === normalized
+        );
+    }
+    if (!match && normalized) {
+        match = options.find(opt => {
+            const optText = opt.text.toLowerCase().trim();
+            return optText !== '' && (optText.includes(normalized) || normalized.includes(optText));
+        });
+    }
+    return match || null;
+}
+
+function setCheckableFieldValue(field, value) {
+    const shouldBeChecked = typeof value === 'boolean'
+        ? value
+        : ['true', '1', 'yes', 'on'].includes(String(value).toLowerCase().trim()) ||
+          String(value) === String(field.value);
+
+    const previousChecked = Boolean(field.checked);
+    const nativeCheckedSetter = getNativePropertySetter(field, 'checked', 'INPUT');
+    if (nativeCheckedSetter) {
+        nativeCheckedSetter.call(field, shouldBeChecked);
+    } else {
+        field.checked = shouldBeChecked;
+    }
+
+    syncReactCheckedTracker(field, previousChecked);
+    field.dispatchEvent(createEvent(field, 'Event', 'input', { bubbles: true }));
+    field.dispatchEvent(createEvent(field, 'Event', 'change', { bubbles: true }));
+    return true;
+}
+
 /**
  * Type text into an input field with human-like timing
  * Includes variable delays, occasional mistakes, and pauses.
@@ -74,13 +209,18 @@ export function sleep(ms) {
  * @returns {Promise<void>}
  */
 export async function humanType(input, text, options = {}) {
+    if (!input || text === undefined || text === null) return;
+
+    const str = String(text);
     const {
         clearFirst = true,
         triggerFinalEvents = true
     } = options;
     
     // Focus the input first
-    input.focus();
+    if (typeof input.focus === 'function') {
+        input.focus();
+    }
     await randomDelay(CONFIG.delays.beforeTyping.min, CONFIG.delays.beforeTyping.max);
     
     // Clear existing value if requested
@@ -89,8 +229,8 @@ export async function humanType(input, text, options = {}) {
     }
     
     // Type each character
-    for (let i = 0; i < text.length; i++) {
-        const char = text[i];
+    for (let i = 0; i < str.length; i++) {
+        const char = str[i];
         
         // Occasional longer pause (simulating thinking)
         if (Math.random() < CONFIG.typing.pauseChance) {
@@ -98,7 +238,7 @@ export async function humanType(input, text, options = {}) {
         }
         
         // Simulate occasional typo (and correction)
-        if (Math.random() < CONFIG.typing.mistakeChance && i < text.length - 1) {
+        if (Math.random() < CONFIG.typing.mistakeChance && i < str.length - 1) {
             await typeCharacter(input, getRandomChar());
             await randomDelay(100, 200);
             await deleteLastCharacter(input);
@@ -115,8 +255,8 @@ export async function humanType(input, text, options = {}) {
     // Trigger final events after typing completes
     if (triggerFinalEvents) {
         await randomDelay(CONFIG.delays.afterTyping.min, CONFIG.delays.afterTyping.max);
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('blur', { bubbles: true }));
+        input.dispatchEvent(createEvent(input, 'Event', 'change', { bubbles: true }));
+        input.dispatchEvent(createEvent(input, 'Event', 'blur', { bubbles: true }));
     }
 }
 
@@ -128,11 +268,12 @@ export async function humanType(input, text, options = {}) {
  */
 async function typeCharacter(input, char) {
     const keyCode = char.charCodeAt(0);
+    const code = getKeyCodeForChar(char);
     
     // Key down
-    input.dispatchEvent(new KeyboardEvent('keydown', {
+    input.dispatchEvent(createEvent(input, 'KeyboardEvent', 'keydown', {
         key: char,
-        code: `Key${char.toUpperCase()}`,
+        code,
         keyCode: keyCode,
         which: keyCode,
         bubbles: true,
@@ -140,9 +281,9 @@ async function typeCharacter(input, char) {
     }));
     
     // Key press (deprecated but some sites still use it)
-    input.dispatchEvent(new KeyboardEvent('keypress', {
+    input.dispatchEvent(createEvent(input, 'KeyboardEvent', 'keypress', {
         key: char,
-        code: `Key${char.toUpperCase()}`,
+        code,
         keyCode: keyCode,
         which: keyCode,
         charCode: keyCode,
@@ -150,27 +291,20 @@ async function typeCharacter(input, char) {
         cancelable: true
     }));
     
-    // Update the value
-    const start = input.selectionStart || input.value.length;
-    const end = input.selectionEnd || input.value.length;
-    const newValue = input.value.slice(0, start) + char + input.value.slice(end);
+    // Update the value (safely handling selectionStart = 0 and non-selectable types)
+    const currentValue = input.value !== undefined && input.value !== null ? String(input.value) : '';
+    const { start, end, supported } = getSelectionRange(input);
+    const newValue = currentValue.slice(0, start) + char + currentValue.slice(end);
     
-    // Use native setter for React compatibility
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value'
-    )?.set;
+    setNativeValue(input, newValue);
     
-    if (nativeSetter) {
-        nativeSetter.call(input, newValue);
-    } else {
-        input.value = newValue;
+    // Update cursor position if supported by this input type
+    if (supported) {
+        setSelectionCaret(input, start + char.length);
     }
     
-    // Update cursor position
-    input.selectionStart = input.selectionEnd = start + 1;
-    
     // Input event
-    input.dispatchEvent(new InputEvent('input', {
+    input.dispatchEvent(createEvent(input, 'InputEvent', 'input', {
         data: char,
         inputType: 'insertText',
         bubbles: true,
@@ -178,9 +312,9 @@ async function typeCharacter(input, char) {
     }));
     
     // Key up
-    input.dispatchEvent(new KeyboardEvent('keyup', {
+    input.dispatchEvent(createEvent(input, 'KeyboardEvent', 'keyup', {
         key: char,
-        code: `Key${char.toUpperCase()}`,
+        code,
         keyCode: keyCode,
         which: keyCode,
         bubbles: true,
@@ -196,7 +330,7 @@ async function typeCharacter(input, char) {
 async function deleteLastCharacter(input) {
     const keyCode = 8; // Backspace
     
-    input.dispatchEvent(new KeyboardEvent('keydown', {
+    input.dispatchEvent(createEvent(input, 'KeyboardEvent', 'keydown', {
         key: 'Backspace',
         code: 'Backspace',
         keyCode: keyCode,
@@ -204,24 +338,36 @@ async function deleteLastCharacter(input) {
         bubbles: true
     }));
     
-    // Update value
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value'
-    )?.set;
-    
-    const newValue = input.value.slice(0, -1);
-    if (nativeSetter) {
-        nativeSetter.call(input, newValue);
+    const currentValue = input.value !== undefined && input.value !== null ? String(input.value) : '';
+    const { start, end, supported } = getSelectionRange(input);
+
+    let newValue;
+    let nextCaret = start;
+    if (supported) {
+        if (start !== end) {
+            newValue = currentValue.slice(0, start) + currentValue.slice(end);
+            nextCaret = start;
+        } else if (start > 0) {
+            newValue = currentValue.slice(0, start - 1) + currentValue.slice(end);
+            nextCaret = start - 1;
+        } else {
+            newValue = currentValue;
+        }
     } else {
-        input.value = newValue;
+        newValue = currentValue.slice(0, -1);
+    }
+
+    setNativeValue(input, newValue);
+    if (supported) {
+        setSelectionCaret(input, nextCaret);
     }
     
-    input.dispatchEvent(new InputEvent('input', {
+    input.dispatchEvent(createEvent(input, 'InputEvent', 'input', {
         inputType: 'deleteContentBackward',
         bubbles: true
     }));
     
-    input.dispatchEvent(new KeyboardEvent('keyup', {
+    input.dispatchEvent(createEvent(input, 'KeyboardEvent', 'keyup', {
         key: 'Backspace',
         code: 'Backspace',
         keyCode: keyCode,
@@ -237,21 +383,19 @@ async function deleteLastCharacter(input) {
  */
 async function selectAllAndDelete(input) {
     // Select all
-    input.select();
+    if (typeof input.select === 'function') {
+        try {
+            input.select();
+        } catch {
+            // Ignore on elements that do not support select()
+        }
+    }
     await randomDelay(50, 100);
     
-    // Delete
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value'
-    )?.set;
+    // Delete using element-appropriate native setter and reset React tracker
+    setNativeValue(input, '');
     
-    if (nativeSetter) {
-        nativeSetter.call(input, '');
-    } else {
-        input.value = '';
-    }
-    
-    input.dispatchEvent(new InputEvent('input', {
+    input.dispatchEvent(createEvent(input, 'InputEvent', 'input', {
         inputType: 'deleteContentBackward',
         bubbles: true
     }));
@@ -277,9 +421,10 @@ function getRandomChar() {
  * @param {number} fromY - Start Y coordinate
  * @param {number} toX - End X coordinate
  * @param {number} toY - End Y coordinate
+ * @param {Document} doc - Target document (defaults to global document)
  * @returns {Promise<void>}
  */
-export async function humanMouseMove(fromX, fromY, toX, toY) {
+export async function humanMouseMove(fromX, fromY, toX, toY, doc = globalThis.document) {
     const steps = CONFIG.mouse.minSteps + 
                   Math.floor(Math.random() * (CONFIG.mouse.maxSteps - CONFIG.mouse.minSteps));
     
@@ -287,6 +432,7 @@ export async function humanMouseMove(fromX, fromY, toX, toY) {
     // Add some randomness to make the curve more natural
     const controlX = (fromX + toX) / 2 + (Math.random() - 0.5) * CONFIG.mouse.curveVariation * 2;
     const controlY = (fromY + toY) / 2 + (Math.random() - 0.5) * CONFIG.mouse.curveVariation * 2;
+    const view = doc?.defaultView || globalThis;
     
     for (let i = 0; i <= steps; i++) {
         const t = i / steps;
@@ -304,13 +450,15 @@ export async function humanMouseMove(fromX, fromY, toX, toY) {
         const jitterY = (Math.random() - 0.5) * 2;
         
         // Dispatch mouse move event
-        document.dispatchEvent(new MouseEvent('mousemove', {
-            clientX: x + jitterX,
-            clientY: y + jitterY,
-            bubbles: true,
-            cancelable: true,
-            view: window
-        }));
+        if (doc && typeof doc.dispatchEvent === 'function') {
+            doc.dispatchEvent(createEvent({ ownerDocument: doc }, 'MouseEvent', 'mousemove', {
+                clientX: x + jitterX,
+                clientY: y + jitterY,
+                bubbles: true,
+                cancelable: true,
+                view
+            }));
+        }
         
         // Small delay between steps (variable for more realism)
         await sleep(CONFIG.mouse.stepDelayMs + Math.random() * 5);
@@ -326,23 +474,29 @@ export async function humanMouseMove(fromX, fromY, toX, toY) {
  * @returns {Promise<void>}
  */
 export async function humanClick(element, options = {}) {
+    if (!element) return;
+
     const {
         moveFromCurrent = true,
         addHoverDelay = true
     } = options;
+    const view = getView(element);
+    const doc = getDocument(element);
     
     // Get element position
-    const rect = element.getBoundingClientRect();
+    const rect = typeof element.getBoundingClientRect === 'function'
+        ? element.getBoundingClientRect()
+        : { left: 0, top: 0, width: 0, height: 0 };
     const targetX = rect.left + rect.width / 2 + (Math.random() - 0.5) * 10;
     const targetY = rect.top + rect.height / 2 + (Math.random() - 0.5) * 10;
     
     // Move mouse to element (if enabled)
     if (moveFromCurrent) {
         // Start from a random position (simulating where mouse might be)
-        const startX = Math.random() * window.innerWidth;
-        const startY = Math.random() * window.innerHeight;
+        const startX = Math.random() * (view?.innerWidth || 1024);
+        const startY = Math.random() * (view?.innerHeight || 768);
         
-        await humanMouseMove(startX, startY, targetX, targetY);
+        await humanMouseMove(startX, startY, targetX, targetY, doc);
     }
     
     // Hover delay
@@ -351,58 +505,58 @@ export async function humanClick(element, options = {}) {
     }
     
     // Mouse over/enter events
-    element.dispatchEvent(new MouseEvent('mouseover', {
+    element.dispatchEvent(createEvent(element, 'MouseEvent', 'mouseover', {
         clientX: targetX,
         clientY: targetY,
         bubbles: true,
         cancelable: true,
-        view: window
+        view
     }));
     
-    element.dispatchEvent(new MouseEvent('mouseenter', {
+    element.dispatchEvent(createEvent(element, 'MouseEvent', 'mouseenter', {
         clientX: targetX,
         clientY: targetY,
         bubbles: true,
         cancelable: true,
-        view: window
+        view
     }));
     
     await randomDelay(20, 50);
     
     // Mouse down
-    element.dispatchEvent(new MouseEvent('mousedown', {
+    element.dispatchEvent(createEvent(element, 'MouseEvent', 'mousedown', {
         clientX: targetX,
         clientY: targetY,
         button: 0,
         buttons: 1,
         bubbles: true,
         cancelable: true,
-        view: window
+        view
     }));
     
     // Brief delay between down and up (human reaction time)
     await randomDelay(50, 120);
     
     // Mouse up
-    element.dispatchEvent(new MouseEvent('mouseup', {
+    element.dispatchEvent(createEvent(element, 'MouseEvent', 'mouseup', {
         clientX: targetX,
         clientY: targetY,
         button: 0,
         buttons: 0,
         bubbles: true,
         cancelable: true,
-        view: window
+        view
     }));
     
     // Click event
-    element.dispatchEvent(new MouseEvent('click', {
+    element.dispatchEvent(createEvent(element, 'MouseEvent', 'click', {
         clientX: targetX,
         clientY: targetY,
         button: 0,
         buttons: 0,
         bubbles: true,
         cancelable: true,
-        view: window
+        view
     }));
     
     // Post-click delay
@@ -416,8 +570,11 @@ export async function humanClick(element, options = {}) {
  * @returns {Promise<void>}
  */
 export async function humanFocus(element) {
+    if (!element) return;
     await humanClick(element, { moveFromCurrent: false, addHoverDelay: false });
-    element.focus();
+    if (typeof element.focus === 'function') {
+        element.focus();
+    }
     await randomDelay(50, 150);
 }
 
@@ -431,51 +588,72 @@ export async function humanFocus(element) {
  * @returns {Promise<boolean>} Success
  */
 export async function humanFillField(field, value, options = {}) {
+    if (!field || value === undefined || value === null) return false;
+
     const {
         useTyping = true,  // If false, use instant fill (faster but more detectable)
         moveMouse = false  // Mouse movement is slow, disable by default
     } = options;
     
     try {
+        const view = getView(field);
+        const tagName = field.tagName?.toUpperCase() || '';
+        const inputType = field.type?.toLowerCase() || '';
+
+        if (tagName === 'INPUT' && inputType === 'file') {
+            return false;
+        }
+
         // Scroll field into view if needed
-        const rect = field.getBoundingClientRect();
-        if (rect.top < 0 || rect.bottom > window.innerHeight) {
-            field.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            await sleep(300);
+        if (typeof field.getBoundingClientRect === 'function') {
+            const rect = field.getBoundingClientRect();
+            const viewportHeight = view?.innerHeight || 0;
+            if ((rect.top < 0 || (viewportHeight > 0 && rect.bottom > viewportHeight)) &&
+                typeof field.scrollIntoView === 'function') {
+                field.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                await sleep(300);
+            }
         }
         
         // Click/focus the field
         if (moveMouse) {
             await humanClick(field);
         } else {
-            field.focus();
+            if (typeof field.focus === 'function') {
+                field.focus();
+            }
             await randomDelay(50, 150);
         }
         
         // Fill the value
-        if (useTyping && field.tagName !== 'SELECT') {
-            await humanType(field, value);
-        } else {
-            // Instant fill with events
-            const nativeSetter = Object.getOwnPropertyDescriptor(
-                field.tagName === 'TEXTAREA' ? 
-                    window.HTMLTextAreaElement.prototype : 
-                    window.HTMLInputElement.prototype,
-                'value'
-            )?.set;
-            
-            if (nativeSetter) {
-                nativeSetter.call(field, value);
+        if (tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio')) {
+            setCheckableFieldValue(field, value);
+        } else if (tagName === 'SELECT') {
+            if (field.options && field.options.length > 0) {
+                const match = findMatchingSelectOption(field, value);
+                if (!match) {
+                    return false;
+                }
+                match.selected = true;
+                setNativeValue(field, match.value);
             } else {
-                field.value = value;
+                setNativeValue(field, String(value));
             }
+            await randomDelay(30, 80);
+            field.dispatchEvent(createEvent(field, 'Event', 'input', { bubbles: true }));
+            await randomDelay(20, 50);
+            field.dispatchEvent(createEvent(field, 'Event', 'change', { bubbles: true }));
+        } else if (useTyping) {
+            await humanType(field, String(value));
+        } else {
+            setNativeValue(field, String(value));
             
             // Still add small delays for realism
             await randomDelay(30, 80);
             
-            field.dispatchEvent(new Event('input', { bubbles: true }));
+            field.dispatchEvent(createEvent(field, 'Event', 'input', { bubbles: true }));
             await randomDelay(20, 50);
-            field.dispatchEvent(new Event('change', { bubbles: true }));
+            field.dispatchEvent(createEvent(field, 'Event', 'change', { bubbles: true }));
         }
         
         // Delay before moving to next field
@@ -496,6 +674,7 @@ export async function humanFillField(field, value, options = {}) {
  * @returns {Promise<number>} Number of successfully filled fields
  */
 export async function humanFillMultipleFields(fieldValues, options = {}) {
+    if (!Array.isArray(fieldValues)) return 0;
     let successCount = 0;
     
     for (const { field, value } of fieldValues) {
@@ -515,33 +694,36 @@ export async function humanFillMultipleFields(fieldValues, options = {}) {
  * @returns {boolean} Success
  */
 export function quickFillField(field, value) {
+    if (!field || value === undefined || value === null) return false;
+
     try {
-        const tagName = field.tagName.toUpperCase();
-        
-        let nativeSetter;
-        if (tagName === 'TEXTAREA') {
-            nativeSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLTextAreaElement.prototype, 'value'
-            )?.set;
-        } else if (tagName === 'SELECT') {
-            nativeSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLSelectElement.prototype, 'value'
-            )?.set;
+        const tagName = field.tagName?.toUpperCase() || '';
+        const inputType = field.type?.toLowerCase() || '';
+
+        if (tagName === 'INPUT' && inputType === 'file') {
+            return false;
+        }
+
+        if (tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio')) {
+            setCheckableFieldValue(field, value);
+            field.dispatchEvent(createEvent(field, 'Event', 'blur', { bubbles: true }));
+            return true;
+        }
+
+        if (tagName === 'SELECT' && field.options && field.options.length > 0) {
+            const match = findMatchingSelectOption(field, value);
+            if (!match) {
+                return false;
+            }
+            match.selected = true;
+            setNativeValue(field, match.value);
         } else {
-            nativeSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement.prototype, 'value'
-            )?.set;
+            setNativeValue(field, String(value));
         }
         
-        if (nativeSetter) {
-            nativeSetter.call(field, value);
-        } else {
-            field.value = value;
-        }
-        
-        field.dispatchEvent(new Event('input', { bubbles: true }));
-        field.dispatchEvent(new Event('change', { bubbles: true }));
-        field.dispatchEvent(new Event('blur', { bubbles: true }));
+        field.dispatchEvent(createEvent(field, 'Event', 'input', { bubbles: true }));
+        field.dispatchEvent(createEvent(field, 'Event', 'change', { bubbles: true }));
+        field.dispatchEvent(createEvent(field, 'Event', 'blur', { bubbles: true }));
         
         return true;
     } catch (error) {
