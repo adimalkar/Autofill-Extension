@@ -49,7 +49,14 @@ async function loadBundledScript(path) {
         script.src = url;
         script.dataset.src = path; // Mark for duplicate detection
         script.onload = () => resolve();
-        script.onerror = () => reject(new Error(`Failed to load bundled library: ${path}`));
+        script.onerror = () => {
+            if (typeof script.remove === 'function') {
+                script.remove();
+            } else if (script.parentNode && typeof script.parentNode.removeChild === 'function') {
+                script.parentNode.removeChild(script);
+            }
+            reject(new Error(`Failed to load bundled library: ${path}`));
+        };
         document.head.appendChild(script);
     });
 }
@@ -112,13 +119,30 @@ async function loadMammoth() {
 }
 
 /**
+ * Convert a File/Blob-like object or ArrayBuffer to an ArrayBuffer without
+ * relying on the global File constructor (safe in Node and mock contexts).
+ */
+async function toArrayBuffer(file) {
+    if (file && typeof file.arrayBuffer === 'function') {
+        return await file.arrayBuffer();
+    }
+    return file;
+}
+
+/**
  * Get file extension from filename
  * @param {string} filename - File name
  * @returns {string} Lowercase extension without dot
  */
 export function getFileExtension(filename) {
-    const parts = filename.split('.');
-    return parts.length > 1 ? parts.pop().toLowerCase() : '';
+    if (typeof filename !== 'string') {
+        return '';
+    }
+    const trimmed = filename.trim();
+    const lastDot = trimmed.lastIndexOf('.');
+    return lastDot > 0 && lastDot < trimmed.length - 1
+        ? trimmed.slice(lastDot + 1).toLowerCase()
+        : '';
 }
 
 /**
@@ -157,12 +181,7 @@ export async function readPDF(file) {
     await loadPdfJs();
     
     // Get ArrayBuffer from file if needed
-    let arrayBuffer;
-    if (file instanceof File) {
-        arrayBuffer = await file.arrayBuffer();
-    } else {
-        arrayBuffer = file;
-    }
+    const arrayBuffer = await toArrayBuffer(file);
     
     // Load the PDF document
     const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -196,12 +215,7 @@ export async function readDOCX(file) {
     await loadMammoth();
     
     // Get ArrayBuffer from file if needed
-    let arrayBuffer;
-    if (file instanceof File) {
-        arrayBuffer = await file.arrayBuffer();
-    } else {
-        arrayBuffer = file;
-    }
+    const arrayBuffer = await toArrayBuffer(file);
     
     // Extract text using Mammoth
     const result = await window.mammoth.extractRawText({ arrayBuffer });
@@ -286,6 +300,10 @@ export async function readDOC(file) {
  * @returns {Promise<{text: string, format: string, pages: number}>}
  */
 export async function readResumeFile(file, onProgress) {
+    if (!file || typeof file.name !== 'string') {
+        throw new Error('No valid file provided.');
+    }
+    
     const extension = getFileExtension(file.name);
     
     if (!isSupported(file.name)) {
@@ -385,6 +403,9 @@ export async function readResumeFile(file, onProgress) {
  * @returns {string} Cleaned text
  */
 function cleanText(text) {
+    if (typeof text !== 'string') {
+        return '';
+    }
     return text
         // Normalize whitespace
         .replace(/\r\n/g, '\n')
@@ -410,6 +431,16 @@ export function validateFile(file) {
     // Check if file exists
     if (!file) {
         return { valid: false, error: 'No file provided' };
+    }
+    
+    // Check file name
+    if (typeof file.name !== 'string' || !file.name.trim()) {
+        return { valid: false, error: 'File name is missing or invalid.' };
+    }
+    
+    // Check file size validity
+    if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) {
+        return { valid: false, error: 'Invalid file size.' };
     }
     
     // Check file size (max 10MB)
