@@ -23,12 +23,17 @@ const PROVIDERS = {
             balanced: 'openai/gpt-4o-mini',
             best: 'openai/gpt-4o'
         },
-        getHeaders: (apiKey) => ({
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': chrome.runtime.getURL(''),
-            'X-Title': 'Resume Autofill Pro'
-        })
+        getHeaders: (apiKey) => {
+            const headers = {
+                'Authorization': `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                'X-Title': 'Resume Autofill Pro'
+            };
+            if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+                headers['HTTP-Referer'] = chrome.runtime.getURL('');
+            }
+            return headers;
+        }
     },
     openai: {
         name: 'OpenAI',
@@ -118,22 +123,32 @@ CRITICAL RULES - MUST FOLLOW:
  * @returns {Promise<Object>} Parsed resume data
  */
 export async function parseWithLLM(resumeText, options = {}) {
+    const safeOptions = options && typeof options === 'object' ? options : {};
     const {
         provider = 'openrouter',
         apiKey,
         quality = 'cheap'
-    } = options;
+    } = safeOptions;
     
-    if (!apiKey) {
+    const trimmedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!trimmedApiKey) {
         throw new Error('API key is required for LLM parsing. Please add your API key in Settings.');
     }
     
-    const providerConfig = PROVIDERS[provider];
+    if (typeof resumeText !== 'string' || !resumeText.trim()) {
+        throw new Error('Resume text must be a non-empty string.');
+    }
+    
+    const providerConfig = Object.prototype.hasOwnProperty.call(PROVIDERS, provider)
+        ? PROVIDERS[provider]
+        : null;
     if (!providerConfig) {
         throw new Error(`Unknown provider: ${provider}. Use 'openrouter', 'openai', or 'gemini'.`);
     }
     
-    const model = providerConfig.models[quality] || providerConfig.models.cheap;
+    const model = Object.prototype.hasOwnProperty.call(providerConfig.models, quality)
+        ? providerConfig.models[quality]
+        : providerConfig.models.cheap;
     
     // Truncate resume if too long (save tokens)
     const maxChars = 8000;
@@ -145,13 +160,13 @@ export async function parseWithLLM(resumeText, options = {}) {
         let response;
         
         if (provider === 'gemini') {
-            response = await callGeminiAPI(truncatedText, model, apiKey);
+            response = await callGeminiAPI(truncatedText, model, trimmedApiKey);
         } else {
             response = await callOpenAICompatibleAPI(
                 truncatedText, 
                 model, 
                 providerConfig.baseUrl, 
-                providerConfig.getHeaders(apiKey)
+                providerConfig.getHeaders(trimmedApiKey)
             );
         }
         
@@ -207,8 +222,8 @@ async function callOpenAICompatibleAPI(resumeText, model, baseUrl, headers) {
     const data = await response.json();
     
     return {
-        content: data.choices[0]?.message?.content || '',
-        tokensUsed: data.usage?.total_tokens
+        content: data?.choices?.[0]?.message?.content || '',
+        tokensUsed: data?.usage?.total_tokens
     };
 }
 
@@ -216,7 +231,7 @@ async function callOpenAICompatibleAPI(resumeText, model, baseUrl, headers) {
  * Call Google Gemini API
  */
 async function callGeminiAPI(resumeText, model, apiKey) {
-    const url = `${PROVIDERS.gemini.baseUrl}/${model}:generateContent?key=${apiKey}`;
+    const url = `${PROVIDERS.gemini.baseUrl}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     
     const response = await fetch(url, {
         method: 'POST',
@@ -242,7 +257,7 @@ async function callGeminiAPI(resumeText, model, apiKey) {
     const data = await response.json();
     
     return {
-        content: data.candidates?.[0]?.content?.parts?.[0]?.text || '',
+        content: data?.candidates?.[0]?.content?.parts?.[0]?.text || '',
         tokensUsed: null // Gemini doesn't return token count in same way
     };
 }
@@ -251,25 +266,37 @@ async function callGeminiAPI(resumeText, model, apiKey) {
  * Parse JSON from LLM response (handles markdown code blocks)
  */
 function parseJSONResponse(response) {
-    let content = response.content.trim();
-    
-    // Remove markdown code blocks if present
-    if (content.startsWith('```json')) {
-        content = content.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-    } else if (content.startsWith('```')) {
-        content = content.replace(/^```\s*/, '').replace(/\s*```$/, '');
-    }
-    
-    try {
-        return JSON.parse(content);
-    } catch (e) {
-        // Try to extract JSON from response
-        const jsonMatch = content.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-            return JSON.parse(jsonMatch[0]);
-        }
+    const rawContent = response?.content;
+    if (typeof rawContent !== 'string' || !rawContent.trim()) {
         throw new Error('Failed to parse LLM response as JSON');
     }
+    
+    let content = rawContent.trim();
+    
+    // Remove markdown code blocks if present (including prose around a fenced block)
+    const fencedMatch = content.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (fencedMatch) {
+        content = fencedMatch[1].trim();
+    }
+    
+    let parsed;
+    try {
+        parsed = JSON.parse(content);
+    } catch (e) {
+        // Try to extract JSON object from response
+        const jsonMatch = content.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+            parsed = JSON.parse(jsonMatch[0]);
+        } else {
+            throw new Error('Failed to parse LLM response as JSON');
+        }
+    }
+    
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('LLM response JSON must be an object');
+    }
+    
+    return parsed;
 }
 
 /**
@@ -277,20 +304,39 @@ function parseJSONResponse(response) {
  * Filters out placeholder/fake data that LLMs sometimes generate
  */
 function sanitizeParsedData(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return {};
+    }
+    
     const sanitized = { ...data };
     
+    // Normalize string null-like placeholders before field-specific validation
+    for (const [key, value] of Object.entries(sanitized)) {
+        if (value === null || value === undefined) {
+            sanitized[key] = null;
+        } else if (typeof value === 'string') {
+            const normalized = value.trim().toLowerCase();
+            if (normalized === 'null' || normalized === 'undefined' || normalized === 'n/a' || normalized === 'not available') {
+                sanitized[key] = null;
+            }
+        }
+    }
+    
     // Placeholder patterns to detect fake data
+    const fakeDomains = ['example.com', 'test.com', 'sample.com'];
     const fakePlaceholders = [
         'johndoe', 'janedoe', 'john.doe', 'jane.doe',
-        'example.com', 'test.com', 'sample.com',
         'yourname', 'username', 'placeholder',
-        'xxx', 'abc123', 'n/a', 'not available'
+        'xxx', 'abc123'
     ];
     
     // Validate ZIP code - must be exactly 5 digits and not match phone number
     if (sanitized.zipCode) {
-        const zip = sanitized.zipCode.toString().trim();
-        const phone = (sanitized.phone || '').replace(/\D/g, ''); // Remove non-digits from phone
+        const zip = String(sanitized.zipCode).trim();
+        const phoneRaw = sanitized.phone;
+        const phone = (typeof phoneRaw === 'string' || typeof phoneRaw === 'number')
+            ? String(phoneRaw).replace(/\D/g, '')
+            : ''; // Remove non-digits from phone
         
         // Check if ZIP is valid (5 digits) and not derived from phone number
         const isValidZip = /^\d{5}(-\d{4})?$/.test(zip);
@@ -299,6 +345,8 @@ function sanitizeParsedData(data) {
         if (!isValidZip || isFromPhone) {
             console.warn(`[Tier3] Filtering invalid ZIP code: ${zip} (isValidZip: ${isValidZip}, isFromPhone: ${isFromPhone})`);
             sanitized.zipCode = null;
+        } else {
+            sanitized.zipCode = zip;
         }
     }
     
@@ -306,45 +354,73 @@ function sanitizeParsedData(data) {
     const urlFields = ['linkedinUrl', 'githubUrl', 'portfolioWebsite'];
     for (const field of urlFields) {
         const value = sanitized[field];
-        if (value) {
-            const lowerValue = value.toLowerCase();
-            
-            // Check for fake placeholders
-            const hasFakePlaceholder = fakePlaceholders.some(p => lowerValue.includes(p));
-            
-            // Check for valid URL structure
-            const isValidUrl = value.startsWith('http://') || value.startsWith('https://');
-            
-            // LinkedIn specific validation
-            if (field === 'linkedinUrl') {
-                const isValidLinkedIn = lowerValue.includes('linkedin.com/in/') && 
-                                        !hasFakePlaceholder;
-                if (!isValidLinkedIn) {
-                    console.warn(`[Tier3] Filtering invalid LinkedIn URL: ${value}`);
-                    sanitized[field] = null;
-                }
-            }
-            // GitHub specific validation
-            else if (field === 'githubUrl') {
-                const isValidGithub = lowerValue.includes('github.com/') && 
-                                      !hasFakePlaceholder;
-                if (!isValidGithub) {
-                    console.warn(`[Tier3] Filtering invalid GitHub URL: ${value}`);
-                    sanitized[field] = null;
-                }
-            }
-            // General URL validation
-            else if (!isValidUrl || hasFakePlaceholder) {
-                console.warn(`[Tier3] Filtering invalid URL: ${value}`);
+        if (value !== null && value !== undefined) {
+            if (typeof value !== 'string') {
+                console.warn(`[Tier3] Filtering non-string ${field} value`);
                 sanitized[field] = null;
+                continue;
             }
-        }
-    }
-    
-    // Clean up null/undefined values
-    for (const [key, value] of Object.entries(sanitized)) {
-        if (value === null || value === undefined || value === 'null' || value === 'undefined') {
-            sanitized[key] = null;
+            
+            const trimmed = value.trim();
+            if (!trimmed) {
+                sanitized[field] = null;
+                continue;
+            }
+            
+            let parsedUrl;
+            try {
+                parsedUrl = new URL(trimmed);
+            } catch (e) {
+                console.warn(`[Tier3] Filtering invalid URL: ${trimmed}`);
+                sanitized[field] = null;
+                continue;
+            }
+            
+            const isHttpProtocol = parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:';
+            const host = parsedUrl.hostname.toLowerCase();
+            const path = parsedUrl.pathname || '';
+            const hostAndPath = `${host}${path}`.toLowerCase();
+            
+            const hasFakeDomain = fakeDomains.some(d => host === d || host.endsWith(`.${d}`));
+            const hasFakePlaceholder = hasFakeDomain || fakePlaceholders.some(p => hostAndPath.includes(p));
+            
+            if (!isHttpProtocol || !host || hasFakePlaceholder) {
+                console.warn(`[Tier3] Filtering invalid URL: ${trimmed}`);
+                sanitized[field] = null;
+                continue;
+            }
+            
+            // LinkedIn specific validation (hostname boundary + non-empty /in/<handle>)
+            if (field === 'linkedinUrl') {
+                const isValidLinkedIn =
+                    (host === 'linkedin.com' || host.endsWith('.linkedin.com')) &&
+                    /^\/in\/[^/]+/i.test(path);
+                if (!isValidLinkedIn) {
+                    console.warn(`[Tier3] Filtering invalid LinkedIn URL: ${trimmed}`);
+                    sanitized[field] = null;
+                } else {
+                    sanitized[field] = trimmed;
+                }
+            }
+            // GitHub specific validation (hostname boundary + non-empty /<username>)
+            else if (field === 'githubUrl') {
+                const isValidGithub =
+                    (host === 'github.com' || host.endsWith('.github.com')) &&
+                    /^\/[^/]+/.test(path);
+                if (!isValidGithub) {
+                    console.warn(`[Tier3] Filtering invalid GitHub URL: ${trimmed}`);
+                    sanitized[field] = null;
+                } else {
+                    sanitized[field] = trimmed;
+                }
+            }
+            // General portfolio URL validation
+            else if (!host.includes('.')) {
+                console.warn(`[Tier3] Filtering invalid URL: ${trimmed}`);
+                sanitized[field] = null;
+            } else {
+                sanitized[field] = trimmed;
+            }
         }
     }
     
@@ -378,8 +454,10 @@ function addConfidenceScores(data) {
  * Estimate cost for parsing (rough estimates)
  */
 export function estimateCost(textLength, provider = 'openrouter', quality = 'cheap') {
+    const numericLength = Number(textLength);
+    const safeLength = Number.isFinite(numericLength) && numericLength > 0 ? numericLength : 0;
     // Rough token estimation (1 token ≈ 4 chars)
-    const inputTokens = Math.ceil(textLength / 4);
+    const inputTokens = Math.ceil(safeLength / 4);
     const outputTokens = 500; // Estimated output
     
     // Prices per 1M tokens (as of 2024)
@@ -393,11 +471,20 @@ export function estimateCost(textLength, provider = 'openrouter', quality = 'che
             cheap: { input: 0.15, output: 0.60 },
             balanced: { input: 0.15, output: 0.60 },
             best: { input: 2.50, output: 10.00 }
+        },
+        gemini: {
+            cheap: { input: 0.075, output: 0.30 }, // Gemini 1.5 Flash
+            balanced: { input: 0.075, output: 0.30 },
+            best: { input: 1.25, output: 5.00 } // Gemini 1.5 Pro
         }
     };
     
-    const providerPrices = prices[provider] || prices.openrouter;
-    const tierPrices = providerPrices[quality] || providerPrices.cheap;
+    const providerPrices = Object.prototype.hasOwnProperty.call(prices, provider)
+        ? prices[provider]
+        : prices.openrouter;
+    const tierPrices = Object.prototype.hasOwnProperty.call(providerPrices, quality)
+        ? providerPrices[quality]
+        : providerPrices.cheap;
     
     const cost = (inputTokens * tierPrices.input + outputTokens * tierPrices.output) / 1000000;
     
@@ -409,14 +496,29 @@ export function estimateCost(textLength, provider = 'openrouter', quality = 'che
 }
 
 /**
+ * Helper to read a non-empty trimmed API key string safely
+ */
+function readTrimmedKey(keys, provider) {
+    if (!keys || typeof keys !== 'object' || !Object.prototype.hasOwnProperty.call(keys, provider)) {
+        return '';
+    }
+    const raw = keys[provider];
+    return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/**
  * Check if API key is configured for any provider
  */
 export async function hasApiKey() {
     try {
         // Use chrome.storage.sync to match background.js storage location
         const result = await chrome.storage.sync.get(['apiKeys']);
-        const keys = result.apiKeys || {};
-        return Boolean(keys.openrouter || keys.openai || keys.gemini);
+        const keys = result?.apiKeys || {};
+        return Boolean(
+            readTrimmedKey(keys, 'openrouter') ||
+            readTrimmedKey(keys, 'openai') ||
+            readTrimmedKey(keys, 'gemini')
+        );
     } catch (e) {
         console.error('[Tier3] Error checking API key:', e);
         return false;
@@ -430,26 +532,30 @@ export async function getConfiguredProvider() {
     try {
         // Use chrome.storage.sync to match background.js storage location
         const result = await chrome.storage.sync.get(['apiKeys', 'settings']);
-        const keys = result.apiKeys || {};
-        const settings = result.settings || {};
+        const keys = result?.apiKeys || {};
+        const settings = result?.settings || {};
         
         console.log('[Tier3] Retrieved keys:', Object.keys(keys));
         console.log('[Tier3] Settings preferredProvider:', settings.preferredProvider);
         
         // Priority: user preference > first available
         const preferredProvider = settings.preferredProvider;
+        const preferredKey = Object.prototype.hasOwnProperty.call(PROVIDERS, preferredProvider)
+            ? readTrimmedKey(keys, preferredProvider)
+            : '';
         
-        if (preferredProvider && keys[preferredProvider]) {
+        if (preferredKey) {
             console.log('[Tier3] Using preferred provider:', preferredProvider);
-            return { provider: preferredProvider, apiKey: keys[preferredProvider] };
+            return { provider: preferredProvider, apiKey: preferredKey };
         }
         
         // Default priority: openrouter (cheapest) > openai > gemini
         const providerPriority = ['openrouter', 'openai', 'gemini'];
         for (const provider of providerPriority) {
-            if (keys[provider]) {
+            const key = readTrimmedKey(keys, provider);
+            if (key) {
                 console.log('[Tier3] Using available provider:', provider);
-                return { provider, apiKey: keys[provider] };
+                return { provider, apiKey: key };
             }
         }
         
