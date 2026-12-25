@@ -132,7 +132,8 @@ async function saveUserProfile(profile) {
  */
 async function getSettings() {
     const stored = await getFromStorage(STORAGE_KEYS.SETTINGS, {});
-    return { ...DEFAULT_SETTINGS, ...stored };
+    const safeStored = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+    return { ...DEFAULT_SETTINGS, ...safeStored };
 }
 
 /**
@@ -140,7 +141,8 @@ async function getSettings() {
  */
 async function saveSettings(settings) {
     const current = await getSettings();
-    return await saveToStorage(STORAGE_KEYS.SETTINGS, { ...current, ...settings });
+    const safeSettings = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+    return await saveToStorage(STORAGE_KEYS.SETTINGS, { ...current, ...safeSettings });
 }
 
 // ========================================
@@ -148,17 +150,30 @@ async function saveSettings(settings) {
 // ========================================
 
 /**
+ * Read a trimmed API key safely without prototype lookup
+ */
+function readApiKey(apiKeys, provider) {
+    if (!apiKeys || typeof apiKeys !== 'object' || !Object.prototype.hasOwnProperty.call(apiKeys, provider)) {
+        return '';
+    }
+    const raw = apiKeys[provider];
+    return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/**
  * Get API keys (encrypted in production)
  */
 async function getApiKeys() {
-    return await getFromStorage(STORAGE_KEYS.API_KEYS, {});
+    const stored = await getFromStorage(STORAGE_KEYS.API_KEYS, {});
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
 }
 
 /**
  * Save API keys
  */
 async function saveApiKeys(keys) {
-    return await saveToStorage(STORAGE_KEYS.API_KEYS, keys);
+    const safeKeys = keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : {};
+    return await saveToStorage(STORAGE_KEYS.API_KEYS, safeKeys);
 }
 
 // ========================================
@@ -166,11 +181,57 @@ async function saveApiKeys(keys) {
 // ========================================
 
 /**
+ * Call OpenRouter API
+ */
+async function callOpenRouter(prompt, options = {}) {
+    const apiKeys = await getApiKeys();
+    const apiKey = readApiKey(apiKeys, 'openrouter');
+
+    if (!apiKey) {
+        throw new Error('OpenRouter API key not configured');
+    }
+
+    const {
+        model = 'deepseek/deepseek-chat',
+        maxTokens = 500,
+        temperature = 0.7
+    } = options || {};
+
+    const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+        'X-Title': 'Resume Autofill Pro'
+    };
+    if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        headers['HTTP-Referer'] = chrome.runtime.getURL('');
+    }
+
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            max_tokens: maxTokens,
+            temperature
+        })
+    });
+
+    if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(`OpenRouter API error: ${response.status} - ${errorData.error?.message || 'Unknown error'}`);
+    }
+
+    const data = await response.json();
+    return data?.choices?.[0]?.message?.content || '';
+}
+
+/**
  * Call OpenAI API
  */
 async function callOpenAI(prompt, options = {}) {
     const apiKeys = await getApiKeys();
-    const apiKey = apiKeys.openai;
+    const apiKey = readApiKey(apiKeys, 'openai');
     
     if (!apiKey) {
         throw new Error('OpenAI API key not configured');
@@ -180,7 +241,7 @@ async function callOpenAI(prompt, options = {}) {
         model = 'gpt-4o-mini',
         maxTokens = 500,
         temperature = 0.7
-    } = options;
+    } = options || {};
     
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -202,7 +263,7 @@ async function callOpenAI(prompt, options = {}) {
     }
     
     const data = await response.json();
-    return data.choices[0]?.message?.content || '';
+    return data?.choices?.[0]?.message?.content || '';
 }
 
 /**
@@ -210,7 +271,7 @@ async function callOpenAI(prompt, options = {}) {
  */
 async function callGemini(prompt, options = {}) {
     const apiKeys = await getApiKeys();
-    const apiKey = apiKeys.gemini;
+    const apiKey = readApiKey(apiKeys, 'gemini');
     
     if (!apiKey) {
         throw new Error('Gemini API key not configured');
@@ -219,10 +280,10 @@ async function callGemini(prompt, options = {}) {
     const {
         model = 'gemini-1.5-flash',
         maxTokens = 500
-    } = options;
+    } = options || {};
     
     const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
             method: 'POST',
             headers: {
@@ -243,7 +304,7 @@ async function callGemini(prompt, options = {}) {
     }
     
     const data = await response.json();
-    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
 }
 
 /**
@@ -256,24 +317,29 @@ async function generateContent(prompt, options = {}) {
         throw new Error('Cloud LLM is disabled in settings');
     }
     
-    if (settings.preferredLLM === 'gemini') {
+    const provider = settings.preferredProvider || settings.preferredLLM || 'openai';
+    if (provider === 'gemini') {
         return await callGemini(prompt, options);
-    } else {
+    } else if (provider === 'openrouter') {
+        return await callOpenRouter(prompt, options);
+    } else if (provider === 'openai') {
         return await callOpenAI(prompt, options);
     }
+    throw new Error(`Unsupported LLM provider: ${provider}`);
 }
 
 /**
  * Generate a cover letter
  */
 async function generateCoverLetter(jobInfo) {
-    const profile = await getUserProfile();
+    const safeJobInfo = jobInfo && typeof jobInfo === 'object' ? jobInfo : {};
+    const profile = (await getUserProfile()) || {};
     
     const prompt = `Write a professional cover letter for the following job application.
 
-Job Title: ${jobInfo.title || 'Not specified'}
-Company: ${jobInfo.company || 'Not specified'}
-Job Description: ${jobInfo.description || 'Not provided'}
+Job Title: ${safeJobInfo.title || 'Not specified'}
+Company: ${safeJobInfo.company || 'Not specified'}
+Job Description: ${safeJobInfo.description || 'Not provided'}
 
 Applicant Background:
 - Name: ${profile.firstName || ''} ${profile.lastName || ''}
@@ -297,13 +363,14 @@ Generate only the cover letter text, no additional commentary.`;
  * Generate answer for "Why do you want to work here?"
  */
 async function generateWhyWorkHere(jobInfo) {
-    const profile = await getUserProfile();
+    const safeJobInfo = jobInfo && typeof jobInfo === 'object' ? jobInfo : {};
+    const profile = (await getUserProfile()) || {};
     
     const prompt = `Generate a concise answer for the job application question: "Why do you want to work here?"
 
-Company: ${jobInfo.company || 'this company'}
-Role: ${jobInfo.title || 'this position'}
-Company Description: ${jobInfo.companyDescription || 'Not provided'}
+Company: ${safeJobInfo.company || 'this company'}
+Role: ${safeJobInfo.title || 'this position'}
+Company Description: ${safeJobInfo.companyDescription || 'Not provided'}
 
 Applicant Background:
 - Current Role: ${profile.currentJobTitle || 'Not specified'}
@@ -328,14 +395,25 @@ Generate only the answer, no additional commentary.`;
  * Update fill statistics
  */
 async function updateStatistics(filled, total) {
-    const stats = await getFromStorage(STORAGE_KEYS.STATISTICS, {
+    const stored = await getFromStorage(STORAGE_KEYS.STATISTICS, {
         totalFieldsFilled: 0,
         totalApplications: 0,
         lastFillDate: null
     });
-    
-    stats.totalFieldsFilled += filled;
-    stats.totalApplications += 1;
+    const stats = stored && typeof stored === 'object' && !Array.isArray(stored)
+        ? { ...stored }
+        : { totalFieldsFilled: 0, totalApplications: 0, lastFillDate: null };
+
+    const safeFilled = typeof filled === 'number' && Number.isFinite(filled) && filled >= 0 ? filled : 0;
+    const prevFilled = typeof stats.totalFieldsFilled === 'number' && Number.isFinite(stats.totalFieldsFilled)
+        ? stats.totalFieldsFilled
+        : 0;
+    const prevApps = typeof stats.totalApplications === 'number' && Number.isFinite(stats.totalApplications)
+        ? stats.totalApplications
+        : 0;
+
+    stats.totalFieldsFilled = prevFilled + safeFilled;
+    stats.totalApplications = prevApps + 1;
     stats.lastFillDate = new Date().toISOString();
     
     await saveToStorage(STORAGE_KEYS.STATISTICS, stats);
@@ -350,10 +428,25 @@ async function updateStatistics(filled, total) {
  * This creates events with isTrusted: true
  */
 async function trustedClick(tabId, selector) {
+    if (!chrome.debugger) {
+        return { success: false, error: 'Debugger API not available' };
+    }
+    if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) {
+        return { success: false, error: 'Invalid tabId' };
+    }
+    if (typeof selector !== 'string' || !selector.trim()) {
+        return { success: false, error: 'Invalid selector' };
+    }
+
+    let attached = false;
     try {
         // Attach debugger
         await chrome.debugger.attach({ tabId }, '1.3');
+        attached = true;
         log('Debugger attached to tab', tabId);
+        
+        // Safely serialize selector to prevent JS code injection in Runtime.evaluate
+        const serializedSelector = JSON.stringify(selector);
         
         // Get element coordinates
         const evalResult = await chrome.debugger.sendCommand(
@@ -362,7 +455,7 @@ async function trustedClick(tabId, selector) {
             {
                 expression: `
                     (function() {
-                        const el = document.querySelector('${selector}');
+                        const el = document.querySelector(${serializedSelector});
                         if (!el) return null;
                         const rect = el.getBoundingClientRect();
                         return { x: rect.left + rect.width/2, y: rect.top + rect.height/2 };
@@ -372,7 +465,7 @@ async function trustedClick(tabId, selector) {
             }
         );
         
-        const coords = evalResult.result?.value;
+        const coords = evalResult?.result?.value;
         if (!coords) {
             throw new Error('Element not found: ' + selector);
         }
@@ -397,15 +490,18 @@ async function trustedClick(tabId, selector) {
         
         // Detach debugger
         await chrome.debugger.detach({ tabId });
+        attached = false;
         
         return { success: true };
     } catch (err) {
         error('Trusted click failed:', err);
         
         // Try to detach debugger even on error
-        try {
-            await chrome.debugger.detach({ tabId });
-        } catch (e) { /* ignore */ }
+        if (attached) {
+            try {
+                await chrome.debugger.detach({ tabId });
+            } catch (e) { /* ignore */ }
+        }
         
         return { success: false, error: err.message };
     }
@@ -416,6 +512,11 @@ async function trustedClick(tabId, selector) {
 // ========================================
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (!request || typeof request !== 'object' || typeof request.action !== 'string') {
+        sendResponse({ error: 'Invalid request' });
+        return false;
+    }
+
     log('Message received:', request.action);
     
     const handleAsync = async () => {
@@ -467,16 +568,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             
             // Trusted click (for protected sites)
             case 'trustedClick':
-                return await trustedClick(sender.tab?.id || request.tabId, request.selector);
+                return await trustedClick(sender?.tab?.id ?? request.tabId, request.selector);
             
             // Inject script into page's main world
-            case 'injectScript':
+            case 'injectScript': {
+                const targetTabId = sender?.tab?.id ?? request.tabId;
                 await chrome.scripting.executeScript({
-                    target: { tabId: sender.tab?.id || request.tabId },
+                    target: { tabId: targetTabId },
                     files: ['injected.js'],
                     world: 'MAIN'
                 });
                 return { success: true };
+            }
             
             default:
                 return { error: 'Unknown action: ' + request.action };
@@ -564,6 +667,7 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
 
     // Handle context menu clicks
     chrome.contextMenus.onClicked.addListener((info, tab) => {
+        if (!info || !tab || typeof tab.id !== 'number') return;
         if (info.menuItemId === 'autofill-page') {
             chrome.tabs.sendMessage(tab.id, { action: 'autofill' });
         } else if (info.menuItemId === 'autofill-field') {

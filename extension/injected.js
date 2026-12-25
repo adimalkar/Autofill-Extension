@@ -55,24 +55,131 @@
         return key ? element[key] : null;
     }
     
+    // ========================================
+    // DOM UTILITIES
+    // ========================================
+
+    /**
+     * Query a selector across the document and open Shadow DOM roots without throwing on invalid selectors.
+     */
+    function querySelectorDeepSafe(selector, rootNode = document) {
+        if (typeof selector !== 'string' || !selector.trim() || !rootNode) return null;
+
+        if (typeof rootNode.querySelector === 'function') {
+            try {
+                const match = rootNode.querySelector(selector);
+                if (match) return match;
+            } catch (err) {
+                return null;
+            }
+        }
+
+        if (typeof rootNode.querySelectorAll === 'function') {
+            let elements = [];
+            try {
+                elements = rootNode.querySelectorAll('*');
+            } catch (err) {
+                return null;
+            }
+            for (const el of elements) {
+                if (el && el.shadowRoot) {
+                    const shadowMatch = querySelectorDeepSafe(selector, el.shadowRoot);
+                    if (shadowMatch) return shadowMatch;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Set value/checked via the element's matching native prototype descriptor and reset React's _valueTracker.
+     */
+    function applyNativeValue(element, value) {
+        if (!element) return false;
+
+        const view = element.ownerDocument?.defaultView || window;
+        const isCheckable = element.type === 'checkbox' || element.type === 'radio';
+
+        if (isCheckable) {
+            const previousChecked = Boolean(element.checked);
+            const boolVal =
+                typeof value === 'boolean'
+                    ? value
+                    : String(value).toLowerCase() === 'true' || String(value) === '1';
+
+            const inputProto = view?.HTMLInputElement?.prototype;
+            const nativeCheckedSetter = inputProto
+                ? Object.getOwnPropertyDescriptor(inputProto, 'checked')?.set
+                : null;
+
+            if (nativeCheckedSetter) {
+                nativeCheckedSetter.call(element, boolVal);
+            } else {
+                element.checked = boolVal;
+            }
+
+            if (element._valueTracker && typeof element._valueTracker.setValue === 'function') {
+                const trackedPrevious =
+                    previousChecked !== boolVal ? String(previousChecked) : String(!boolVal);
+                element._valueTracker.setValue(trackedPrevious);
+            }
+
+            return true;
+        }
+
+        const previousValue =
+            element.value !== undefined && element.value !== null ? String(element.value) : '';
+        const tagName = element.tagName?.toUpperCase();
+
+        let proto = view?.HTMLInputElement?.prototype;
+        if (tagName === 'TEXTAREA') {
+            proto = view?.HTMLTextAreaElement?.prototype;
+        } else if (tagName === 'SELECT') {
+            proto = view?.HTMLSelectElement?.prototype;
+        }
+
+        const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+        if (nativeSetter) {
+            nativeSetter.call(element, value);
+        } else {
+            element.value = value;
+        }
+
+        if (element._valueTracker && typeof element._valueTracker.setValue === 'function') {
+            const currentValue =
+                element.value !== undefined && element.value !== null ? String(element.value) : '';
+            const trackedPrevious =
+                previousValue !== currentValue ? previousValue : (currentValue === '' ? ' ' : '');
+            element._valueTracker.setValue(trackedPrevious);
+        }
+
+        return Boolean(nativeSetter);
+    }
+
     /**
      * Trigger React's onChange handler directly
-     * This bypasses the synthetic event system and directly calls the handler
+     * Updates the DOM value via the matching native setter first so target preserves
+     * real DOM prototype properties (name, type, id, checked, getAttribute, etc.).
      */
-    function triggerReactOnChange(element, value) {
+    function triggerReactOnChange(element, value, skipNativeApply = false) {
+        if (!element) return false;
         const props = getReactProps(element);
         
         if (props && typeof props.onChange === 'function') {
-            // Create a synthetic event-like object
+            if (!skipNativeApply) {
+                applyNativeValue(element, value);
+            }
+
+            const view = element.ownerDocument?.defaultView || window;
+            const EventCtor = view?.Event || Event;
             const syntheticEvent = {
                 target: element,
                 currentTarget: element,
                 type: 'change',
                 preventDefault: () => {},
                 stopPropagation: () => {},
-                nativeEvent: new Event('change'),
-                // Include the value
-                ...{ target: { ...element, value } }
+                nativeEvent: new EventCtor('change', { bubbles: true, cancelable: true })
             };
             
             try {
@@ -157,9 +264,9 @@
         
         // Try to get from devtools hook
         const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
-        if (hook && hook.renderers) {
+        if (hook && hook.renderers && typeof hook.renderers[Symbol.iterator] === 'function') {
             for (const [, renderer] of hook.renderers) {
-                if (renderer.version) return renderer.version;
+                if (renderer?.version) return renderer.version;
             }
         }
         
@@ -177,7 +284,7 @@
         return !!(
             window.Vue ||
             document.querySelector('[data-v-]') ||
-            document.body.__vue__
+            document.body?.__vue__
         );
     }
     
@@ -185,6 +292,7 @@
      * Get Vue instance from element
      */
     function getVueInstance(element) {
+        if (!element) return null;
         return element.__vue__ || element.__vueParentComponent || null;
     }
     
@@ -231,8 +339,10 @@
      * Get Angular scope/component
      */
     function getAngularScope(element) {
+        if (!element) return null;
+
         // Angular 1.x
-        if (window.angular) {
+        if (window.angular && typeof window.angular.element === 'function') {
             return window.angular.element(element).scope();
         }
         
@@ -260,28 +370,26 @@
         };
         
         if (!element) return results;
+
+        const view = element.ownerDocument?.defaultView || window;
+        const EventCtor = view?.Event || Event;
+        const usedNativeSetter = applyNativeValue(element, value);
         
         // Try React first (most common in job sites)
         if (isReactPage()) {
             results.framework = 'react';
             
-            // Method 1: Direct onChange trigger
-            if (triggerReactOnChange(element, value)) {
+            // Method 1: Direct onChange trigger (DOM value + tracker already synced above)
+            if (triggerReactOnChange(element, value, true)) {
                 results.success = true;
                 results.method = 'react-onChange';
                 return results;
             }
             
             // Method 2: Native setter + events (fallback)
-            const nativeSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement.prototype,
-                'value'
-            )?.set;
-            
-            if (nativeSetter) {
-                nativeSetter.call(element, value);
-                element.dispatchEvent(new Event('input', { bubbles: true }));
-                element.dispatchEvent(new Event('change', { bubbles: true }));
+            if (usedNativeSetter) {
+                element.dispatchEvent(new EventCtor('input', { bubbles: true, cancelable: true }));
+                element.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
                 results.success = true;
                 results.method = 'native-setter';
                 return results;
@@ -293,24 +401,25 @@
             results.framework = 'vue';
             
             if (triggerVueUpdate(element, value)) {
+                element.dispatchEvent(new EventCtor('input', { bubbles: true, cancelable: true }));
+                element.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
                 results.success = true;
                 results.method = 'vue-model';
                 return results;
             }
         }
         
-        // Angular or vanilla - just set value and dispatch events
+        // Angular or vanilla - dispatch events after value update
         if (isAngularPage()) {
             results.framework = 'angular';
         } else {
             results.framework = 'vanilla';
         }
         
-        element.value = value;
-        element.dispatchEvent(new Event('input', { bubbles: true }));
-        element.dispatchEvent(new Event('change', { bubbles: true }));
+        element.dispatchEvent(new EventCtor('input', { bubbles: true, cancelable: true }));
+        element.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
         results.success = true;
-        results.method = 'direct-assignment';
+        results.method = usedNativeSetter ? 'native-setter' : 'direct-assignment';
         
         return results;
     }
@@ -326,17 +435,19 @@
         // Only accept messages from same window
         if (event.source !== window) return;
         
-        const { type, payload } = event.data || {};
+        const data = event.data && typeof event.data === 'object' ? event.data : {};
+        const { type, payload } = data;
         
         // Only handle our messages
-        if (!type || !type.startsWith('AUTOFILL_PRO_')) return;
+        if (typeof type !== 'string' || !type.startsWith('AUTOFILL_PRO_')) return;
         
         console.log(PREFIX, 'Received message:', type);
+        const safePayload = payload && typeof payload === 'object' ? payload : {};
         
         switch (type) {
             case 'AUTOFILL_PRO_SET_VALUE': {
-                const { selector, value, id } = payload;
-                const element = document.querySelector(selector);
+                const { selector, value, id } = safePayload;
+                const element = querySelectorDeepSafe(selector);
                 
                 if (element) {
                     const result = setValueWithFrameworkSupport(element, value);
@@ -370,8 +481,8 @@
             }
             
             case 'AUTOFILL_PRO_TRIGGER_REACT_CHANGE': {
-                const { selector, value, id } = payload;
-                const element = document.querySelector(selector);
+                const { selector, value, id } = safePayload;
+                const element = querySelectorDeepSafe(selector);
                 
                 if (element) {
                     const success = triggerReactOnChange(element, value);
@@ -380,6 +491,11 @@
                     window.postMessage({
                         type: 'AUTOFILL_PRO_TRIGGER_RESULT',
                         payload: { id, success }
+                    }, '*');
+                } else {
+                    window.postMessage({
+                        type: 'AUTOFILL_PRO_TRIGGER_RESULT',
+                        payload: { id, success: false, error: 'Element not found' }
                     }, '*');
                 }
                 break;
