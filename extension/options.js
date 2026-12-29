@@ -233,18 +233,28 @@ document.addEventListener('DOMContentLoaded', async () => {
      * Import profile from JSON file
      */
     async function importProfile(event) {
-        const file = event.target.files[0];
+        const file = event.target.files?.[0];
         if (!file) return;
         
         try {
             const text = await file.text();
             const data = JSON.parse(text);
+
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                throw new Error('Invalid backup file format');
+            }
+
+            const hasProfile = data.profile && typeof data.profile === 'object' && !Array.isArray(data.profile);
+            const hasSettings = data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings);
+            if (!hasProfile && !hasSettings) {
+                throw new Error('Backup file must contain a profile or settings object');
+            }
             
-            if (data.profile) {
+            if (hasProfile) {
                 await chrome.runtime.sendMessage({ action: 'saveProfile', profile: data.profile });
             }
             
-            if (data.settings) {
+            if (hasSettings) {
                 await chrome.runtime.sendMessage({ action: 'saveSettings', settings: data.settings });
             }
             
@@ -425,8 +435,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                     result.warnings.forEach(w => console.warn('[Options] Warning:', w));
                 }
             } else {
-                console.error('[Options] Parsing failed:', result.errors);
-                showMessage(`Parsing failed: ${result.errors.join(', ')}`, 'error');
+                console.error('[Options] Parsing failed:', result?.errors);
+                const errors = Array.isArray(result?.errors) && result.errors.length > 0
+                    ? result.errors
+                    : ['Unknown error'];
+                showMessage(`Parsing failed: ${errors.join(', ')}`, 'error');
             }
             
         } catch (err) {
@@ -530,9 +543,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Add fields in priority order, then remaining
         const displayedFields = new Set();
         
+        const safeScores = scores && typeof scores === 'object' ? scores : {};
+        
         for (const field of priorityFields) {
             if (data[field] && data[field].toString().trim()) {
-                addFieldRow(container, field, data[field], scores[field], fieldLabels[field] || formatFieldName(field));
+                addFieldRow(container, field, data[field], safeScores[field], fieldLabels[field] || formatFieldName(field));
                 displayedFields.add(field);
             }
         }
@@ -543,7 +558,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (field.startsWith('_') || typeof value === 'object') continue;
             if (!value || !value.toString().trim()) continue;
             
-            addFieldRow(container, field, value, scores[field], fieldLabels[field] || formatFieldName(field));
+            addFieldRow(container, field, value, safeScores[field], fieldLabels[field] || formatFieldName(field));
         }
         
         if (container.children.length === 0) {
@@ -558,18 +573,34 @@ document.addEventListener('DOMContentLoaded', async () => {
         const row = document.createElement('div');
         row.className = 'parsed-field-row';
         
-        const confidenceClass = scoreData?.confidence || 'medium';
-        const confidenceLabel = (scoreData?.confidence || 'medium').replace('_', ' ');
+        const rawConfidence = typeof scoreData?.confidence === 'string' && scoreData.confidence.trim()
+            ? scoreData.confidence.trim().toLowerCase()
+            : 'medium';
+        const confidenceClass = rawConfidence.replace(/[^a-z0-9_-]/g, '') || 'medium';
+        const confidenceLabel = rawConfidence.replace(/_/g, ' ');
         
-        row.innerHTML = `
-            <div class="parsed-field-label">${label}</div>
-            <div class="parsed-field-value">
-                <input type="text" data-field="${fieldId}" value="${escapeHtml(value.toString())}" />
-            </div>
-            <div>
-                <span class="confidence-badge confidence-${confidenceClass}">${confidenceLabel}</span>
-            </div>
-        `;
+        const labelDiv = document.createElement('div');
+        labelDiv.className = 'parsed-field-label';
+        labelDiv.textContent = String(label ?? fieldId);
+
+        const valueDiv = document.createElement('div');
+        valueDiv.className = 'parsed-field-value';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.dataset.field = String(fieldId);
+        input.value = value !== undefined && value !== null ? String(value) : '';
+        valueDiv.appendChild(input);
+
+        const badgeContainer = document.createElement('div');
+        const badge = document.createElement('span');
+        badge.className = `confidence-badge confidence-${confidenceClass}`;
+        badge.textContent = confidenceLabel;
+        badgeContainer.appendChild(badge);
+
+        row.appendChild(labelDiv);
+        row.appendChild(valueDiv);
+        row.appendChild(badgeContainer);
         
         container.appendChild(row);
     }
@@ -682,19 +713,30 @@ document.addEventListener('DOMContentLoaded', async () => {
                             if (mappedValue) {
                                 value = mappedValue;
                             }
-                            // Try to find matching option
-                            const options = Array.from(element.options);
-                            const matchingOption = options.find(opt => 
-                                opt.value.toLowerCase() === value.toLowerCase() ||
-                                opt.text.toLowerCase().includes(value.toLowerCase()) ||
-                                value.toLowerCase().includes(opt.value.toLowerCase())
-                            );
+                            // Try exact match first, then partial match ignoring empty placeholder options
+                            const options = Array.from(element.options || []);
+                            const normalizedTarget = value.toLowerCase().trim();
+                            let matchingOption = options.find(opt => {
+                                const optVal = String(opt.value ?? '').toLowerCase().trim();
+                                const optText = String(opt.text ?? '').toLowerCase().trim();
+                                return optVal === normalizedTarget || optText === normalizedTarget;
+                            });
+                            if (!matchingOption && normalizedTarget) {
+                                matchingOption = options.find(opt => {
+                                    const optVal = String(opt.value ?? '').toLowerCase().trim();
+                                    const optText = String(opt.text ?? '').toLowerCase().trim();
+                                    if (!optVal || !optText) return false;
+                                    return optText.includes(normalizedTarget) || normalizedTarget.includes(optVal);
+                                });
+                            }
                             if (matchingOption) {
                                 element.value = matchingOption.value;
                             } else {
                                 console.warn(`[Options] No matching dropdown option for ${parsedField}:`, value);
                                 continue;
                             }
+                        } else {
+                            continue;
                         }
                     } else {
                         element.value = value;
@@ -716,7 +758,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         showMessage(`Applied ${fieldsApplied} fields from resume. Review and save your profile.`, 'success');
         
         // Switch to personal tab to show results
-        document.querySelector('.tab[data-tab="personal"]').click();
+        document.querySelector('.tab[data-tab="personal"]')?.click();
     }
     
     /**
@@ -749,8 +791,11 @@ document.addEventListener('DOMContentLoaded', async () => {
      * Escape HTML for safe display
      */
     function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        return String(text ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 });

@@ -35,8 +35,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     document.getElementById('statsLink').addEventListener('click', async (e) => {
         e.preventDefault();
-        const stats = await chrome.runtime.sendMessage({ action: 'getStatistics' });
-        showResult(`Filled ${stats.totalFieldsFilled || 0} fields across ${stats.totalApplications || 0} applications`, 'success');
+        try {
+            const stats = await chrome.runtime.sendMessage({ action: 'getStatistics' });
+            showResult(`Filled ${stats?.totalFieldsFilled || 0} fields across ${stats?.totalApplications || 0} applications`, 'success');
+        } catch (err) {
+            console.error('Failed to load statistics:', err);
+            showResult('Unable to load statistics', 'error');
+        }
     });
     
     /**
@@ -92,7 +97,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function loadSettings() {
         try {
             const settings = await chrome.runtime.sendMessage({ action: 'getSettings' });
-            humanModeToggle.checked = settings.useHumanEmulation ?? true;
+            humanModeToggle.checked = settings?.useHumanEmulation ?? true;
         } catch (err) {
             console.error('Failed to load settings:', err);
         }
@@ -114,6 +119,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
     
+    function matchesDomain(hostname, domain) {
+        return hostname === domain || hostname.endsWith(`.${domain}`);
+    }
+
     /**
      * Check current tab status
      */
@@ -127,18 +136,36 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             
             // Check if it's a supported URL
-            const url = new URL(tab.url);
+            let url;
+            try {
+                url = new URL(tab.url);
+            } catch (err) {
+                siteType.textContent = 'Unsupported';
+                setStatus('inactive', 'Unsupported page');
+                return;
+            }
+
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+                siteType.textContent = 'Browser Page';
+                setStatus('inactive', 'Unsupported page');
+                return;
+            }
+
             const hostname = url.hostname.toLowerCase();
             
-            // Detect site type
+            // Detect site type using exact domain boundary matching
             let site = 'Generic';
-            if (hostname.includes('workday.com') || hostname.includes('myworkdayjobs.com')) site = 'Workday';
-            else if (hostname.includes('greenhouse.io')) site = 'Greenhouse';
-            else if (hostname.includes('lever.co')) site = 'Lever';
-            else if (hostname.includes('linkedin.com')) site = 'LinkedIn';
-            else if (hostname.includes('indeed.com')) site = 'Indeed';
-            else if (hostname.includes('icims.com')) site = 'iCIMS';
-            else if (hostname.includes('smartrecruiters.com')) site = 'SmartRecruiters';
+            if (matchesDomain(hostname, 'workday.com') || matchesDomain(hostname, 'myworkdayjobs.com')) site = 'Workday';
+            else if (matchesDomain(hostname, 'greenhouse.io')) site = 'Greenhouse';
+            else if (matchesDomain(hostname, 'lever.co')) site = 'Lever';
+            else if (matchesDomain(hostname, 'linkedin.com')) site = 'LinkedIn';
+            else if (matchesDomain(hostname, 'indeed.com')) site = 'Indeed';
+            else if (matchesDomain(hostname, 'icims.com')) site = 'iCIMS';
+            else if (matchesDomain(hostname, 'smartrecruiters.com')) site = 'SmartRecruiters';
+            else if (matchesDomain(hostname, 'taleo.net')) site = 'Taleo';
+            else if (matchesDomain(hostname, 'brassring.com')) site = 'BrassRing';
+            else if (matchesDomain(hostname, 'jobvite.com')) site = 'Jobvite';
+            else if (matchesDomain(hostname, 'ashbyhq.com')) site = 'Ashby';
             
             siteType.textContent = site;
             
@@ -186,8 +213,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Get current tab
             const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
             
-            if (!tab) {
+            if (!tab || typeof tab.id !== 'number') {
                 showResult('No active tab found', 'error');
+                setStatus('inactive', 'No active tab');
                 return;
             }
             
@@ -199,16 +227,26 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
             });
             
+            if (!response || typeof response !== 'object') {
+                showResult('No response from page. Try refreshing.', 'error');
+                setStatus('error', 'Error');
+                return;
+            }
+
             if (response.success) {
                 showResult(`✓ Filled ${response.filled} of ${response.total} fields`, 'success');
                 setStatus('active', 'Complete');
                 
-                // Update statistics
-                await chrome.runtime.sendMessage({
-                    action: 'updateStatistics',
-                    filled: response.filled,
-                    total: response.total
-                });
+                // Update statistics (non-fatal if background worker rejects)
+                try {
+                    await chrome.runtime.sendMessage({
+                        action: 'updateStatistics',
+                        filled: response.filled,
+                        total: response.total
+                    });
+                } catch (statsErr) {
+                    console.warn('Failed to update statistics:', statsErr);
+                }
             } else if (response.error) {
                 showResult(`Error: ${response.error}`, 'error');
                 setStatus('error', 'Error');

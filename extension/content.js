@@ -347,13 +347,54 @@
     /**
      * Set input value with React compatibility
      */
-    function setReactInputValue(input, value) {
-        const previousValue = input.value !== undefined && input.value !== null ? String(input.value) : '';
+    function setReactInputValue(input, value, options = {}) {
+        const {
+            dispatchChange = true,
+            dispatchBlur = true
+        } = options;
         const view = input.ownerDocument?.defaultView || window;
+        const EventCtor = view?.Event || Event;
+        const tagName = input.tagName?.toUpperCase();
+        const inputType = typeof input.type === 'string' ? input.type.toLowerCase() : '';
+
+        if (inputType === 'checkbox' || inputType === 'radio') {
+            const previousChecked = Boolean(input.checked);
+            const nextChecked = value === true ||
+                String(value).toLowerCase() === 'true' ||
+                String(value) === '1' ||
+                String(value).toLowerCase() === 'yes';
+            const nativeCheckedSetter = Object.getOwnPropertyDescriptor(
+                view?.HTMLInputElement?.prototype || {},
+                'checked'
+            )?.set;
+
+            if (nativeCheckedSetter) {
+                nativeCheckedSetter.call(input, nextChecked);
+            } else {
+                input.checked = nextChecked;
+            }
+
+            if (input._valueTracker && typeof input._valueTracker.setValue === 'function') {
+                input._valueTracker.setValue(
+                    previousChecked !== nextChecked ? String(previousChecked) : String(!nextChecked)
+                );
+            }
+
+            input.dispatchEvent(new EventCtor('input', { bubbles: true }));
+            if (dispatchChange) {
+                input.dispatchEvent(new EventCtor('change', { bubbles: true }));
+            }
+            if (dispatchBlur) {
+                input.dispatchEvent(new EventCtor('blur', { bubbles: true }));
+            }
+            return;
+        }
+
+        const previousValue = input.value !== undefined && input.value !== null ? String(input.value) : '';
         const nativeSetter = Object.getOwnPropertyDescriptor(
-            input.tagName === 'TEXTAREA' 
-                ? view.HTMLTextAreaElement.prototype 
-                : view.HTMLInputElement.prototype,
+            (tagName === 'TEXTAREA'
+                ? view?.HTMLTextAreaElement?.prototype
+                : view?.HTMLInputElement?.prototype) || {},
             'value'
         )?.set;
         
@@ -372,40 +413,53 @@
         }
         
         // Dispatch events
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('blur', { bubbles: true }));
+        input.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        if (dispatchChange) {
+            input.dispatchEvent(new EventCtor('change', { bubbles: true }));
+        }
+        if (dispatchBlur) {
+            input.dispatchEvent(new EventCtor('blur', { bubbles: true }));
+        }
     }
     
     /**
      * Set select value with fuzzy matching
      */
     function setSelectValue(select, targetValue) {
-        const options = Array.from(select.options);
-        const normalized = targetValue.toLowerCase().trim();
+        if (!select || targetValue === undefined || targetValue === null) {
+            return false;
+        }
+
+        const options = Array.from(select.options || []);
+        const targetStr = String(targetValue);
+        const normalized = targetStr.toLowerCase().trim();
         
         // Try exact match first
-        let match = options.find(o => o.value === targetValue || o.text === targetValue);
+        let match = options.find(o => String(o.value ?? '') === targetStr || String(o.text ?? '') === targetStr);
         
-        // Try case-insensitive
+        // Try case-insensitive exact match
         if (!match) {
             match = options.find(o => 
-                o.value.toLowerCase() === normalized || 
-                o.text.toLowerCase() === normalized
+                String(o.value ?? '').toLowerCase() === normalized || 
+                String(o.text ?? '').toLowerCase().trim() === normalized
             );
         }
         
-        // Try partial match
-        if (!match) {
-            match = options.find(o => 
-                o.text.toLowerCase().includes(normalized) || 
-                normalized.includes(o.text.toLowerCase())
-            );
+        // Try partial match (skip empty placeholder options)
+        if (!match && normalized) {
+            match = options.find(o => {
+                const optText = String(o.text ?? '').toLowerCase().trim();
+                if (!optText || String(o.value ?? '').trim() === '') return false;
+                return optText.includes(normalized) || normalized.includes(optText);
+            });
         }
         
         if (match) {
+            const previousValue = select.value !== undefined && select.value !== null ? String(select.value) : '';
+            const view = select.ownerDocument?.defaultView || window;
+            const EventCtor = view?.Event || Event;
             const nativeSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLSelectElement.prototype,
+                view?.HTMLSelectElement?.prototype || {},
                 'value'
             )?.set;
             
@@ -414,8 +468,16 @@
             } else {
                 select.value = match.value;
             }
+            match.selected = true;
+
+            if (select._valueTracker && typeof select._valueTracker.setValue === 'function') {
+                const currentValue = select.value !== undefined && select.value !== null ? String(select.value) : '';
+                select._valueTracker.setValue(
+                    previousValue !== currentValue ? previousValue : (currentValue === '' ? ' ' : '')
+                );
+            }
             
-            select.dispatchEvent(new Event('change', { bubbles: true }));
+            select.dispatchEvent(new EventCtor('change', { bubbles: true }));
             return true;
         }
         
@@ -439,26 +501,36 @@
      * Type text with human-like delays
      */
     async function humanType(input, text) {
-        input.focus();
+        const str = String(text);
+        const view = input.ownerDocument?.defaultView || window;
+        const EventCtor = view?.Event || Event;
+
+        if (typeof input.focus === 'function') {
+            input.focus();
+        }
         await randomDelay(100, 200);
         
         // Clear existing value
         if (input.value) {
-            input.select();
+            if (typeof input.select === 'function') {
+                try {
+                    input.select();
+                } catch (e) { /* ignore non-selectable input types */ }
+            }
             await sleep(50);
-            setReactInputValue(input, '');
+            setReactInputValue(input, '', { dispatchChange: false, dispatchBlur: false });
             await sleep(50);
         }
         
-        // Type each character
-        for (const char of text) {
-            const current = input.value;
-            setReactInputValue(input, current + char);
+        // Type each character without prematurely blurring mid-input
+        for (const char of str) {
+            const current = input.value !== undefined && input.value !== null ? String(input.value) : '';
+            setReactInputValue(input, current + char, { dispatchChange: false, dispatchBlur: false });
             await randomDelay(50, 150);
         }
         
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('blur', { bubbles: true }));
+        input.dispatchEvent(new EventCtor('change', { bubbles: true }));
+        input.dispatchEvent(new EventCtor('blur', { bubbles: true }));
     }
     
     // ========================================
@@ -471,11 +543,11 @@
      */
     const FIELD_PATTERNS = {
         // Personal Info
-        firstName: /first\s*name|fname|given\s*name|first$/i,
-        lastName: /last\s*name|lname|surname|family\s*name|last$/i,
-        middleName: /middle\s*name|mname/i,
+        firstName: /\bfirst\s*name\b|\bfname\b|\bgiven\s*name\b|\bfirst$/i,
+        lastName: /\blast\s*name\b|\blname\b|\bsurname\b|\bfamily\s*name\b|\blast$/i,
+        middleName: /\bmiddle\s*name\b|\bmname\b/i,
         preferredName: /preferred\s*name|nickname/i,
-        fullName: /full\s*name|name$/i,
+        fullName: /\bfull\s*name\b|\byour\s*name\b|^name$/i,
         
         // Contact
         email: /email|e-mail/i,
@@ -544,7 +616,7 @@
         for (const [fieldType, pattern] of Object.entries(FIELD_PATTERNS)) {
             if (pattern.test(searchStr)) {
                 // Calculate confidence based on match specificity
-                const confidence = calculateMatchConfidence(searchStr, pattern, fieldType);
+                const confidence = calculateMatchConfidence(searchStr, pattern, fieldType, context);
                 return { fieldType, confidence };
             }
         }
@@ -555,7 +627,7 @@
     /**
      * Calculate match confidence score (0-1)
      */
-    function calculateMatchConfidence(searchStr, pattern, fieldType) {
+    function calculateMatchConfidence(searchStr, pattern, fieldType, context = null) {
         // Base confidence
         let confidence = 0.7;
         
@@ -565,7 +637,7 @@
         }
         
         // Higher confidence for autocomplete attribute
-        if (searchStr.includes('autocomplete')) {
+        if (context?.autocomplete) {
             confidence += 0.1;
         }
         
@@ -656,8 +728,9 @@
     }
     
     // Add animation styles
-    const style = document.createElement('style');
-    style.textContent = `
+    if (document.head) {
+        const style = document.createElement('style');
+        style.textContent = `
         @keyframes slideIn {
             from { transform: translateX(100%); opacity: 0; }
             to { transform: translateX(0); opacity: 1; }
@@ -667,19 +740,45 @@
             to { transform: translateX(100%); opacity: 0; }
         }
     `;
-    document.head.appendChild(style);
+        document.head.appendChild(style);
+    }
     
     // ========================================
     // MAIN AUTOFILL LOGIC
     // ========================================
     
     /**
+     * Resolve a profile value safely, mapping aliases between flat Options keys and pattern keys
+     */
+    function getProfileValue(profile, fieldType) {
+        if (!profile || typeof profile !== 'object') return undefined;
+        const own = (key) => (Object.prototype.hasOwnProperty.call(profile, key) ? profile[key] : undefined);
+
+        const direct = own(fieldType);
+        if (direct !== undefined && direct !== '') return direct;
+
+        if (fieldType === 'fullName') {
+            const first = own('firstName') || '';
+            const last = own('lastName') || '';
+            const combined = `${first} ${last}`.trim();
+            return combined || undefined;
+        }
+        if (fieldType === 'sponsorship') return own('sponsorshipRequired');
+        if (fieldType === 'coverLetter') return own('coverLetterTemplate');
+        if (fieldType === 'startDate') return own('jobStartDate');
+        if (fieldType === 'endDate') return own('jobEndDate');
+        if (fieldType === 'address') return own('streetAddress');
+
+        return direct;
+    }
+
+    /**
      * Get user profile data from storage
      */
     async function getUserProfile() {
         return new Promise((resolve) => {
             chrome.storage.sync.get(['userProfile'], (result) => {
-                resolve(result.userProfile || {});
+                resolve(result?.userProfile || {});
             });
         });
     }
@@ -688,7 +787,14 @@
      * Fill a single field
      */
     async function fillField(field, value, useHumanEmulation = false) {
-        if (!field || !value) return false;
+        if (!field || value === undefined || value === null || value === '') return false;
+
+        const tagName = field.tagName?.toUpperCase();
+        const inputType = typeof field.type === 'string' ? field.type.toLowerCase() : '';
+        if (tagName === 'INPUT' && inputType === 'file') {
+            warn('File inputs cannot be auto-filled');
+            return false;
+        }
         
         try {
             // Wait for Chrome autofill race condition
@@ -702,10 +808,14 @@
             }
             
             // Fill based on field type
-            if (field.tagName === 'SELECT') {
+            if (tagName === 'SELECT') {
                 const success = setSelectValue(field, value);
                 if (success) highlightField(field, 'filled');
                 return success;
+            } else if (inputType === 'checkbox' || inputType === 'radio') {
+                setReactInputValue(field, value);
+                highlightField(field, 'filled');
+                return true;
             } else if (useHumanEmulation && CONFIG.useHumanEmulation) {
                 await humanType(field, value);
                 highlightField(field, 'filled');
@@ -776,9 +886,9 @@
             
             if (match && match.confidence > 0.5) {
                 const { fieldType } = match;
-                const value = profile[fieldType];
+                const value = getProfileValue(profile, fieldType);
                 
-                if (value) {
+                if (value !== undefined && value !== null && value !== '') {
                     log(`Filling ${fieldType} (confidence: ${match.confidence.toFixed(2)})`);
                     const success = await fillField(field, value, useHumanEmulation);
                     if (success) filledCount++;
@@ -821,6 +931,11 @@
      * Listen for messages from popup/background
      */
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (!request || typeof request !== 'object' || typeof request.action !== 'string') {
+            sendResponse({ error: 'Invalid request' });
+            return false;
+        }
+
         log('Received message:', request.action);
         
         switch (request.action) {
