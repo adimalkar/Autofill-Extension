@@ -6,7 +6,11 @@ import {
     setReactInputValue,
     setReactTextAreaValue,
     setReactSelectValue,
-    setFieldValue
+    setFieldValue,
+    detectFramework,
+    isReactControlled,
+    getReactFiber,
+    getReactProps
 } from '../extension/lib/react-bridge.js';
 
 /**
@@ -334,4 +338,230 @@ test('react-bridge setFieldValue handles checkbox, shadow-root radio group, file
     assert.equal(setFieldValue(fileInput.el, 'resume.pdf'), false);
     assert.equal(setFieldValue(null, 'anything'), false);
     assert.equal(setReactInputValue(cb.el, null), false);
+});
+
+test('ShadowDomEngine handles invalid selectors, direct shadow hosts, cycles, and null/undefined values', () => {
+    const { createControlledElement } = createReactRealm();
+
+    // Non-DOM call without arguments returns safe defaults instead of throwing ReferenceError
+    assert.deepEqual(ShadowDomEngine.extractAllInputs(), []);
+    assert.equal(ShadowDomEngine.querySelectorDeep('#x'), null);
+    assert.equal(ShadowDomEngine.querySelectorDeep('', {}), null);
+    assert.equal(ShadowDomEngine.querySelectorDeep(null, {}), null);
+
+    // Direct shadow host passed as rootNode + cyclic shadow graph guard
+    const nestedInput = { id: 'deep-input', tagName: 'INPUT' };
+    const hostNode = {
+        querySelector: (sel) => {
+            if (sel === '#[bad') throw new SyntaxError('Invalid selector');
+            return null;
+        },
+        querySelectorAll: () => []
+    };
+    const shadowRoot = {
+        querySelector: (sel) => (sel === '#deep-input' ? nestedInput : null),
+        querySelectorAll: (sel) => {
+            if (sel === 'input, textarea, select') return [nestedInput];
+            if (sel === '*') return [hostNode]; // cycle back to hostNode
+            return [];
+        }
+    };
+    hostNode.shadowRoot = shadowRoot;
+
+    assert.deepEqual(ShadowDomEngine.extractAllInputs(hostNode), [nestedInput]);
+    assert.equal(ShadowDomEngine.querySelectorDeep('#deep-input', hostNode), nestedInput);
+    assert.equal(ShadowDomEngine.querySelectorDeep('#[bad', hostNode), null);
+
+    // injectValueSecurely normalizes null/undefined to '' instead of stringifying 'undefined'
+    const textHarness = createControlledElement({ tagName: 'INPUT', initialValue: 'initial' });
+    ShadowDomEngine.injectValueSecurely(textHarness.el, undefined);
+    assert.equal(textHarness.el.value, '');
+    assert.equal(textHarness.onChangeCalls.length, 1);
+
+    ShadowDomEngine.injectValueSecurely(textHarness.el, null);
+    assert.equal(textHarness.el.value, '');
+
+    // injectValueSecurely handles trimmed/case-insensitive truthy/falsy checkbox strings
+    const cbHarness = createControlledElement({ tagName: 'INPUT', type: 'checkbox', initialChecked: false });
+    ShadowDomEngine.injectValueSecurely(cbHarness.el, ' YES ');
+    assert.equal(cbHarness.el.checked, true);
+    ShadowDomEngine.injectValueSecurely(cbHarness.el, 'false');
+    assert.equal(cbHarness.el.checked, false);
+    ShadowDomEngine.injectValueSecurely(cbHarness.el, ' True ');
+    assert.equal(cbHarness.el.checked, true);
+    ShadowDomEngine.injectValueSecurely(cbHarness.el, undefined);
+    assert.equal(cbHarness.el.checked, false);
+
+    // Non-string tagName and missing dispatchEvent do not throw
+    const partialEl = { value: '', tagName: 123 };
+    assert.doesNotThrow(() => ShadowDomEngine.injectValueSecurely(partialEl, 'ok'));
+    assert.equal(partialEl.value, 'ok');
+});
+
+test('react-bridge setCheckboxValue handles case/whitespace, falsey strings, empty value, and null/undefined', () => {
+    const { createControlledElement } = createReactRealm();
+
+    const cb = createControlledElement({ tagName: 'INPUT', type: 'checkbox', initialChecked: false });
+    cb.el.value = '';
+
+    // Empty, null, and undefined must NOT check a checkbox whose value is ''
+    assert.equal(setFieldValue(cb.el, null), false);
+    assert.equal(setFieldValue(cb.el, undefined), false);
+    assert.equal(setFieldValue(cb.el, ''), true);
+    assert.equal(cb.el.checked, false);
+
+    // Case-insensitive and trimmed truthy strings check it
+    assert.equal(setFieldValue(cb.el, ' YES '), true);
+    assert.equal(cb.el.checked, true);
+    assert.equal(setFieldValue(cb.el, 'False'), true);
+    assert.equal(cb.el.checked, false);
+    assert.equal(setFieldValue(cb.el, ' TRUE '), true);
+    assert.equal(cb.el.checked, true);
+    assert.equal(setFieldValue(cb.el, '0'), true);
+    assert.equal(cb.el.checked, false);
+
+    // Non-boolean custom checkbox value matches explicitly, while 'no' does not check value="no"
+    cb.el.value = 'agree';
+    assert.equal(setFieldValue(cb.el, 'agree'), true);
+    assert.equal(cb.el.checked, true);
+    cb.el.checked = false;
+    cb.el.value = 'no';
+    assert.equal(setFieldValue(cb.el, 'no'), true);
+    assert.equal(cb.el.checked, false);
+
+    // Missing/non-string tagName falls through cleanly
+    assert.equal(setFieldValue({ tagName: null }, 'x'), false);
+});
+
+test('react-bridge setRadioValue escapes special names, skips disabled/null, and trims values', () => {
+    const { createControlledElement } = createReactRealm();
+
+    const rDisabled = createControlledElement({ tagName: 'INPUT', type: 'radio', name: 'work"Auth[0]', initialChecked: false });
+    const rActive = createControlledElement({ tagName: 'INPUT', type: 'radio', name: 'work"Auth[0]', initialChecked: false });
+    rDisabled.el.value = 'yes';
+    rDisabled.el.disabled = true;
+    rActive.el.value = ' yes ';
+
+    const capturedSelectors = [];
+    const root = {
+        querySelectorAll: (sel) => {
+            capturedSelectors.push(sel);
+            return [rDisabled.el, rActive.el];
+        }
+    };
+    rDisabled.el.getRootNode = () => root;
+    rActive.el.getRootNode = () => root;
+
+    // Null/undefined never coerce to 'null'/'undefined'
+    assert.equal(setFieldValue(rActive.el, null), false);
+    assert.equal(setFieldValue(rActive.el, undefined), false);
+
+    assert.equal(setFieldValue(rDisabled.el, 'YES'), true);
+    assert.equal(capturedSelectors[0], 'input[type="radio"][name="work\\"Auth[0]"]');
+    assert.equal(rDisabled.el.checked, false);
+    assert.equal(rActive.el.checked, true);
+
+    // Selector error falls back to [radio] without throwing
+    const rSingle = createControlledElement({ tagName: 'INPUT', type: 'radio', name: 'weird[name]', initialChecked: false });
+    rSingle.el.value = 'opt1';
+    rSingle.el.getRootNode = () => ({
+        querySelectorAll: () => {
+            throw new SyntaxError('Bad selector');
+        }
+    });
+    assert.equal(setFieldValue(rSingle.el, 'opt1'), true);
+    assert.equal(rSingle.el.checked, true);
+});
+
+test('react-bridge setReactSelectValue skips disabled options and avoids matching empty on whitespace target', () => {
+    const { createControlledElement } = createReactRealm();
+    const { el, onChangeCalls } = createControlledElement({
+        tagName: 'SELECT',
+        type: 'select-one',
+        initialValue: '',
+        options: [
+            { value: '', text: '-- Select --' },
+            { value: 'US', text: 'United States', disabled: true },
+            { value: 'CA', text: 'Canada' }
+        ]
+    });
+    el.options[1].disabled = true;
+
+    // Whitespace-only target should not match empty placeholder option
+    assert.equal(setReactSelectValue(el, '   '), false);
+
+    // Disabled option must be skipped
+    assert.equal(setReactSelectValue(el, 'US'), false);
+
+    // Exact empty string still clears to empty value option
+    assert.equal(setReactSelectValue(el, ''), true);
+    assert.equal(el.value, '');
+    assert.equal(onChangeCalls.length, 1);
+
+    // Enabled option with surrounding whitespace matches case-insensitively
+    el.options[2].value = ' CA ';
+    assert.equal(setReactSelectValue(el, 'ca'), true);
+    assert.equal(el.value, ' CA ');
+    assert.equal(onChangeCalls.length, 2);
+    assert.equal(onChangeCalls[1].value, ' CA ');
+});
+
+test('react-bridge detectFramework and React inspection helpers handle missing globals, null body, and Vue 3/Angular attrs', () => {
+    // React helpers guard null/undefined/primitives
+    assert.equal(isReactControlled(null), false);
+    assert.equal(isReactControlled(undefined), false);
+    assert.equal(isReactControlled('str'), false);
+    assert.equal(getReactFiber(null), null);
+    assert.equal(getReactProps(undefined), null);
+
+    const fiber = { tag: 5 };
+    const props = { onChange() {} };
+    const reactEl = { __reactFiber$abc: fiber, __reactProps$abc: props };
+    assert.equal(isReactControlled(reactEl), true);
+    assert.equal(getReactFiber(reactEl), fiber);
+    assert.equal(getReactProps(reactEl), props);
+
+    // Safe when window/document are undefined
+    assert.equal(detectFramework(), 'unknown');
+
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    try {
+        // Safe when document.body is null
+        globalThis.window = {};
+        globalThis.document = { body: null, querySelector: () => null, querySelectorAll: () => [] };
+        assert.equal(detectFramework(), 'unknown');
+
+        // Vue 3 __vue_app__ and data-v-* attribute prefix detection
+        globalThis.document = { body: { __vue_app__: {} }, querySelector: () => null, querySelectorAll: () => [] };
+        assert.equal(detectFramework(), 'vue');
+
+        globalThis.document = {
+            body: {},
+            querySelector: () => null,
+            querySelectorAll: () => [{ attributes: [{ name: 'data-v-7a7a37b1' }] }]
+        };
+        assert.equal(detectFramework(), 'vue');
+
+        // Angular _ngcontent-* attribute prefix detection
+        globalThis.document = {
+            body: {},
+            querySelector: () => null,
+            querySelectorAll: () => [{ attributes: [{ name: '_ngcontent-ng-c12345' }] }]
+        };
+        assert.equal(detectFramework(), 'angular');
+
+        // React body key detection
+        globalThis.document = {
+            body: { __reactContainer$123: {} },
+            querySelector: () => null,
+            querySelectorAll: () => []
+        };
+        assert.equal(detectFramework(), 'react');
+    } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
 });
