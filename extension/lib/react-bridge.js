@@ -15,7 +15,7 @@
  */
 function getNativePropertySetter(element, propName, defaultTagName = 'INPUT') {
     const view = element?.ownerDocument?.defaultView || globalThis;
-    const tagName = element?.tagName?.toUpperCase() || defaultTagName;
+    const tagName = typeof element?.tagName === 'string' ? element.tagName.toUpperCase() : defaultTagName;
 
     let ctorName = 'HTMLInputElement';
     if (tagName === 'TEXTAREA') {
@@ -26,6 +26,47 @@ function getNativePropertySetter(element, propName, defaultTagName = 'INPUT') {
 
     const proto = view?.[ctorName]?.prototype;
     return proto ? Object.getOwnPropertyDescriptor(proto, propName)?.set : undefined;
+}
+
+/**
+ * Escape a value for safe interpolation inside double-quoted CSS attribute selectors.
+ */
+function escapeAttrValue(value) {
+    return String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/[\n\r\f]/g, ' ');
+}
+
+function safeQuerySelector(doc, selector) {
+    if (!doc || typeof doc.querySelector !== 'function') {
+        return null;
+    }
+    try {
+        return doc.querySelector(selector);
+    } catch {
+        return null;
+    }
+}
+
+function hasAttributePrefix(doc, prefix) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') {
+        return false;
+    }
+    try {
+        const elements = doc.querySelectorAll('*');
+        for (const el of elements) {
+            if (!el?.attributes) continue;
+            for (const attr of el.attributes) {
+                if (typeof attr?.name === 'string' && attr.name.startsWith(prefix)) {
+                    return true;
+                }
+            }
+        }
+    } catch {
+        return false;
+    }
+    return false;
 }
 
 function createSyntheticEvent(element, type, init = { bubbles: true, cancelable: true }) {
@@ -176,8 +217,8 @@ export function setReactSelectValue(select, value, options = {}) {
 export function setFieldValue(field, value, options = {}) {
     if (!field) return false;
     
-    const tagName = field.tagName.toUpperCase();
-    const inputType = field.type?.toLowerCase();
+    const tagName = typeof field.tagName === 'string' ? field.tagName.toUpperCase() : '';
+    const inputType = typeof field.type === 'string' ? field.type.toLowerCase() : '';
     
     switch (tagName) {
         case 'INPUT':
@@ -217,11 +258,27 @@ export function setFieldValue(field, value, options = {}) {
  * @returns {boolean} Success
  */
 function setCheckboxValue(checkbox, value, options = {}) {
-    const shouldBeChecked = value === true || 
-                           value === 'true' || 
-                           value === '1' || 
-                           value === 'yes' ||
-                           value === checkbox.value;
+    if (value === undefined || value === null) {
+        return false;
+    }
+
+    const normalized = typeof value === 'string' ? value.trim().toLowerCase() : null;
+    const hasCheckboxValue =
+        checkbox.value !== undefined && checkbox.value !== null && String(checkbox.value) !== '';
+    const shouldBeChecked =
+        value === true ||
+        value === 1 ||
+        normalized === 'true' ||
+        normalized === '1' ||
+        normalized === 'yes' ||
+        (value !== false &&
+            value !== 0 &&
+            normalized !== 'false' &&
+            normalized !== '0' &&
+            normalized !== 'no' &&
+            value !== '' &&
+            hasCheckboxValue &&
+            String(value) === String(checkbox.value));
     
     const previousChecked = Boolean(checkbox.checked);
     if (previousChecked !== shouldBeChecked) {
@@ -253,8 +310,12 @@ function setCheckboxValue(checkbox, value, options = {}) {
  * @returns {boolean} Success
  */
 function setRadioValue(radio, value, options = {}) {
+    if (value === undefined || value === null) {
+        return false;
+    }
+
     const targetStr = String(value);
-    const normalizedTarget = targetStr.toLowerCase();
+    const normalizedTarget = targetStr.toLowerCase().trim();
     const applyChecked = (target) => {
         const previousChecked = Boolean(target.checked);
         const nativeCheckedSetter = options.useNativeSetter !== false
@@ -275,6 +336,7 @@ function setRadioValue(radio, value, options = {}) {
     // Find all radios in this group (supports Shadow DOM roots via getRootNode)
     const name = radio.name;
     if (!name) {
+        if (radio.disabled) return false;
         applyChecked(radio);
         return true;
     }
@@ -282,12 +344,19 @@ function setRadioValue(radio, value, options = {}) {
     const root = typeof radio.getRootNode === 'function'
         ? radio.getRootNode()
         : (radio.ownerDocument || (typeof document !== 'undefined' ? document : null));
-    const radios = root && typeof root.querySelectorAll === 'function'
-        ? root.querySelectorAll(`input[type="radio"][name="${name}"]`)
-        : [radio];
+    let radios = [radio];
+    if (root && typeof root.querySelectorAll === 'function') {
+        try {
+            radios = root.querySelectorAll(`input[type="radio"][name="${escapeAttrValue(name)}"]`);
+        } catch {
+            radios = [radio];
+        }
+    }
     
     for (const r of radios) {
-        if (r.value === targetStr || String(r.value).toLowerCase() === normalizedTarget) {
+        if (!r || r.disabled) continue;
+        const radioVal = r.value === undefined || r.value === null ? '' : String(r.value);
+        if (radioVal === targetStr || radioVal.trim().toLowerCase() === normalizedTarget) {
             applyChecked(r);
             return true;
         }
@@ -395,7 +464,7 @@ function triggerReactTracker(element, previousValue) {
  * @returns {HTMLOptionElement|null} Matching option or null
  */
 function findMatchingOption(select, targetValue) {
-    const options = Array.from(select.options || []);
+    const options = Array.from(select.options || []).filter(opt => opt && !opt.disabled);
     const targetStr = String(targetValue);
     const normalizedTarget = targetStr.toLowerCase().trim();
     
@@ -403,21 +472,21 @@ function findMatchingOption(select, targetValue) {
     let match = options.find(opt => opt.value === targetStr);
     if (match) return match;
     
-    // 2. Case-insensitive value match
-    match = options.find(opt => String(opt.value ?? '').toLowerCase() === normalizedTarget);
-    if (match) return match;
-    
-    // 3. Exact text match
+    // 2. Exact text match
     match = options.find(opt => opt.text === targetStr);
-    if (match) return match;
-    
-    // 4. Case-insensitive text match
-    match = options.find(opt => String(opt.text ?? '').toLowerCase().trim() === normalizedTarget);
     if (match) return match;
     
     if (!normalizedTarget) {
         return null;
     }
+    
+    // 3. Case-insensitive value match
+    match = options.find(opt => String(opt.value ?? '').trim().toLowerCase() === normalizedTarget);
+    if (match) return match;
+    
+    // 4. Case-insensitive text match
+    match = options.find(opt => String(opt.text ?? '').toLowerCase().trim() === normalizedTarget);
+    if (match) return match;
     
     // 5. Partial text match (skip empty placeholder options)
     match = options.find(opt => {
@@ -443,23 +512,29 @@ function findMatchingOption(select, targetValue) {
  * @returns {string} Framework name: 'react', 'vue', 'angular', or 'unknown'
  */
 export function detectFramework() {
+    const win = typeof window !== 'undefined' ? window : null;
+    const doc = typeof document !== 'undefined' ? document : null;
+    const body = doc?.body && typeof doc.body === 'object' ? doc.body : null;
+
     // React detection
-    if (window.React || document.querySelector('[data-reactroot]') || 
-        document.querySelector('[data-reactid]') ||
-        Object.keys(document.body).some(k => k.startsWith('__react'))) {
+    if (win?.React || safeQuerySelector(doc, '[data-reactroot]') || 
+        safeQuerySelector(doc, '[data-reactid]') ||
+        (body && Object.keys(body).some(k => k.startsWith('__react')))) {
         return 'react';
     }
     
     // Vue detection
-    if (window.Vue || document.querySelector('[data-v-]') ||
-        document.body.__vue__) {
+    if (win?.Vue || body?.__vue__ || body?.__vue_app__ ||
+        safeQuerySelector(doc, '[data-v-]') ||
+        hasAttributePrefix(doc, 'data-v-')) {
         return 'vue';
     }
     
     // Angular detection
-    if (window.angular || window.ng || 
-        document.querySelector('[ng-version]') ||
-        document.querySelector('[_ngcontent]')) {
+    if (win?.angular || win?.ng || 
+        safeQuerySelector(doc, '[ng-version]') ||
+        safeQuerySelector(doc, '[_ngcontent]') ||
+        hasAttributePrefix(doc, '_ngcontent')) {
         return 'angular';
     }
     
@@ -473,6 +548,10 @@ export function detectFramework() {
  * @returns {boolean} True if React-controlled
  */
 export function isReactControlled(element) {
+    if (!element || typeof element !== 'object') {
+        return false;
+    }
+
     // Check for React fiber
     const hasReactFiber = Object.keys(element).some(k => 
         k.startsWith('__reactFiber') || k.startsWith('__reactProps')
@@ -494,6 +573,9 @@ export function isReactControlled(element) {
  * @returns {object|null} React fiber or null
  */
 export function getReactFiber(element) {
+    if (!element || typeof element !== 'object') {
+        return null;
+    }
     const key = Object.keys(element).find(k => k.startsWith('__reactFiber$'));
     return key ? element[key] : null;
 }
@@ -505,6 +587,9 @@ export function getReactFiber(element) {
  * @returns {object|null} React props or null
  */
 export function getReactProps(element) {
+    if (!element || typeof element !== 'object') {
+        return null;
+    }
     const key = Object.keys(element).find(k => k.startsWith('__reactProps$'));
     return key ? element[key] : null;
 }

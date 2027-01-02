@@ -12,24 +12,41 @@ export class ShadowDomEngine {
    * @param {Element|Document} rootNode - The starting node for traversal (usually document.body)
    * @returns {Array<HTMLInputElement|HTMLTextAreaElement|HTMLSelectElement>} Flat array of all input fields
    */
-  static extractAllInputs(rootNode = document.body) {
+  static extractAllInputs(rootNode = (typeof document !== 'undefined' ? document.body : null)) {
     const inputs = new Set();
+    const visited = new Set();
     
     // Safety check
     if (!rootNode) return [];
 
     const traverse = (node) => {
-      if (!node) return;
-      const elements = node.querySelectorAll('input, textarea, select');
-      for (const el of elements) {
-        inputs.add(el);
+      if (!node || visited.has(node)) return;
+      visited.add(node);
+
+      if (node.shadowRoot) {
+        traverse(node.shadowRoot);
       }
 
-      const allNodes = node.querySelectorAll('*');
-      for (const el of allNodes) {
-        if (el.shadowRoot) {
-          traverse(el.shadowRoot);
+      if (typeof node.querySelectorAll !== 'function') return;
+
+      try {
+        const elements = node.querySelectorAll('input, textarea, select');
+        for (const el of elements) {
+          inputs.add(el);
         }
+      } catch {
+        // Ignore nodes that throw on querySelectorAll
+      }
+
+      try {
+        const allNodes = node.querySelectorAll('*');
+        for (const el of allNodes) {
+          if (el && el.shadowRoot) {
+            traverse(el.shadowRoot);
+          }
+        }
+      } catch {
+        // Ignore nodes that throw on querySelectorAll
       }
     };
 
@@ -44,19 +61,46 @@ export class ShadowDomEngine {
    * @param {Element|Document} rootNode - Root node to begin deep search
    * @returns {Element|null} Found element or null
    */
-  static querySelectorDeep(selector, rootNode = document.body) {
-    if (!rootNode) return null;
-    const localMatch = rootNode.querySelector(selector);
-    if (localMatch) return localMatch;
+  static querySelectorDeep(selector, rootNode = (typeof document !== 'undefined' ? document.body : null)) {
+    if (!selector || typeof selector !== 'string' || !rootNode) return null;
+    const visited = new Set();
 
-    const allElements = rootNode.querySelectorAll('*');
-    for (const el of allElements) {
-      if (el.shadowRoot) {
-        const shadowMatch = this.querySelectorDeep(selector, el.shadowRoot);
-        if (shadowMatch) return shadowMatch;
+    const search = (node) => {
+      if (!node || visited.has(node)) return null;
+      visited.add(node);
+
+      if (typeof node.querySelector === 'function') {
+        try {
+          const localMatch = node.querySelector(selector);
+          if (localMatch) return localMatch;
+        } catch {
+          return null;
+        }
       }
-    }
-    return null;
+
+      if (node.shadowRoot) {
+        const hostShadowMatch = search(node.shadowRoot);
+        if (hostShadowMatch) return hostShadowMatch;
+      }
+
+      if (typeof node.querySelectorAll === 'function') {
+        try {
+          const allElements = node.querySelectorAll('*');
+          for (const el of allElements) {
+            if (el && el.shadowRoot) {
+              const shadowMatch = search(el.shadowRoot);
+              if (shadowMatch) return shadowMatch;
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      return null;
+    };
+
+    return search(rootNode);
   }
 
   /**
@@ -77,10 +121,15 @@ export class ShadowDomEngine {
 
     if (isCheckable) {
       const previousChecked = Boolean(element.checked);
+      const normalizedBool =
+        typeof value === 'string' ? value.trim().toLowerCase() : null;
       const boolVal =
         typeof value === 'boolean'
           ? value
-          : String(value).toLowerCase() === 'true' || String(value) === '1';
+          : value === 1 ||
+            normalizedBool === 'true' ||
+            normalizedBool === '1' ||
+            normalizedBool === 'yes';
 
       let setViaNative = false;
       try {
@@ -109,7 +158,9 @@ export class ShadowDomEngine {
     } else {
       const previousValue =
         element.value !== undefined && element.value !== null ? String(element.value) : '';
-      const tagName = element.tagName?.toUpperCase();
+      const normalizedValue =
+        value === undefined || value === null ? '' : String(value);
+      const tagName = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
 
       let proto = view?.HTMLInputElement?.prototype;
       if (tagName === 'TEXTAREA') {
@@ -124,7 +175,7 @@ export class ShadowDomEngine {
           ? Object.getOwnPropertyDescriptor(proto, 'value')?.set
           : null;
         if (nativeValueSetter) {
-          nativeValueSetter.call(element, value);
+          nativeValueSetter.call(element, normalizedValue);
           setViaNative = true;
         }
       } catch (e) {
@@ -132,7 +183,7 @@ export class ShadowDomEngine {
       }
 
       if (!setViaNative) {
-        element.value = value;
+        element.value = normalizedValue;
       }
 
       // Reset React's value tracker BEFORE dispatching events so onChange recognizes the change
@@ -143,6 +194,10 @@ export class ShadowDomEngine {
           previousValue !== currentValue ? previousValue : (currentValue === '' ? ' ' : '');
         element._valueTracker.setValue(trackedPrevious);
       }
+    }
+
+    if (typeof EventCtor !== 'function' || typeof element.dispatchEvent !== 'function') {
+      return;
     }
 
     // Simulate natural user interaction event sequence for framework listeners.
